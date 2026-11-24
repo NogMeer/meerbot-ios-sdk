@@ -52,6 +52,7 @@ struct AttachmentContentView: View {
 /// Плашка «иконка + имя + размер». Фолбэк для файлов, локальных превью и не загрузившихся
 /// картинок — вместо краша или пустоты.
 struct AttachmentChip: View {
+    @Environment(\.meerBotChatColors) var colors
     let attachment: Attachment
     let tint: Color
 
@@ -68,13 +69,13 @@ struct AttachmentChip: View {
                     .truncationMode(.middle)
                 Text(mbFormatBytes(attachment.size))
                     .font(.caption2)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(colors.secondaryForeground)
             }
             Spacer(minLength: 0)
         }
         .padding(10)
         .frame(maxWidth: 240, alignment: .leading)
-        .background(Color.mbSurfaceSecondary)
+        .background(colors.secondaryBackground)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
@@ -100,6 +101,7 @@ enum MBMediaImageCache {
 /// Инлайновая картинка вложения: качается авторизованным запросом (через `load`), кладётся в
 /// кэш. Не загрузилась — плашка, а не пустота и не краш.
 struct AttachmentImageView: View {
+    @Environment(\.meerBotChatColors) var colors
     let messageId: Int
     let attachment: Attachment
     let tint: Color
@@ -123,7 +125,7 @@ struct AttachmentImageView: View {
             } else {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.mbSurfaceSecondary)
+                        .fill(colors.secondaryBackground)
                     ProgressView()
                 }
                 .frame(width: 160, height: 120)

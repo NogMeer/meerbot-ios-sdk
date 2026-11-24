@@ -13,7 +13,7 @@ import Foundation
 import SwiftUI
 
 public enum MeerBotPlatform {
-    public static let version = "0.5.0"
+    public static let version = "0.6.0"
     public static let apiBaseUrl = "https://meerbot.ru"
 }
 
@@ -384,6 +384,8 @@ public final class MeerBot {
 
 /// Экран для случая «SDK не настроен» — вместо молчаливой пустоты.
 struct NotConfiguredView: View {
+    @Environment(\.meerBotChatColors) var colors
+
     var body: some View {
         VStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle")
@@ -394,10 +396,11 @@ struct NotConfiguredView: View {
             Text("Вызовите MeerBot.shared.configure(apiKey:) при старте приложения.")
                 .font(.caption)
                 .multilineTextAlignment(.center)
-                .foregroundColor(.secondary)
+                .foregroundColor(colors.secondaryForeground)
         }
+        .foregroundColor(colors.foreground)
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.mbSurface)
+        .background(colors.background)
     }
 }

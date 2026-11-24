@@ -9,6 +9,7 @@ import UIKit
 #endif
 
 public struct ChatView: View {
+    @Environment(\.meerBotChatColors) var colors
 
     @ObservedObject private var controller: ChatController
     @ObservedObject private var store: ChatStore
@@ -79,7 +80,7 @@ public struct ChatView: View {
                     TypingIndicator()
                     Text("\(typing) печатает…")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(colors.secondaryForeground)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 4)
@@ -99,7 +100,7 @@ public struct ChatView: View {
                 onSendAttachments: { controller.send($0, attachments: $1) }
             )
         }
-        .background(Color.mbSurface)
+        .background(colors.background)
         .accentColor(primaryColor)
         .onAppear { controller.start() }
         .onDisappear { controller.stop() }
@@ -107,6 +108,7 @@ public struct ChatView: View {
 }
 
 private struct ChatHeader: View {
+    @Environment(\.meerBotChatColors) var colors
     let title: String
     let primaryColor: Color
     let onClose: () -> Void
@@ -118,12 +120,12 @@ private struct ChatHeader: View {
             Spacer()
             Button(action: onClose) {
                 Image(systemName: "xmark")
-                    .foregroundColor(.secondary)
+                    .foregroundColor(colors.secondaryForeground)
             }
             .accessibilityLabel("Закрыть чат")
         }
         .padding()
-        .background(Color.mbSurface)
+        .background(colors.background)
     }
 }
 
@@ -314,6 +316,7 @@ struct MessagesList: View {
 /// Содержимое ленты — отдельно от прокрутки, чтобы его можно было сравнить и не
 /// пересобирать (см. `MessagesList.list`).
 struct MessagesFeed: View, Equatable {
+    @Environment(\.meerBotChatColors) var colors
     let messages: [ChatMessage]
     let greeting: String?
     /// Состояние подгрузки старых — строка статуса над первым сообщением.
@@ -342,10 +345,10 @@ struct MessagesFeed: View, Equatable {
                 VStack(spacing: 12) {
                     Image(systemName: "bubble.left.and.bubble.right")
                         .font(.system(size: 40))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(colors.secondaryForeground)
                     Text(greeting ?? "Привет! Чем могу помочь?")
                         .multilineTextAlignment(.center)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(colors.secondaryForeground)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 24)
@@ -380,6 +383,7 @@ struct OlderHistoryState: Equatable {
 
 /// Статус подгрузки старых над первым сообщением: спиннер, ошибка с «Повторить» или пусто.
 struct OlderHistoryRow: View {
+    @Environment(\.meerBotChatColors) var colors
     let state: OlderHistoryState
     let onRetry: () -> Void
 
@@ -394,7 +398,7 @@ struct OlderHistoryRow: View {
             }
         }
         .font(.footnote)
-        .foregroundColor(.secondary)
+        .foregroundColor(colors.secondaryForeground)
         // Пустая строка всё равно занимает высоту: иначе ленивому стеку нечего показывать,
         // и onAppear не срабатывает.
         .frame(maxWidth: .infinity, minHeight: 28)
@@ -403,13 +407,14 @@ struct OlderHistoryRow: View {
 }
 
 struct TypingIndicator: View {
+    @Environment(\.meerBotChatColors) var colors
     @State private var bounce = false
 
     var body: some View {
         HStack(spacing: 4) {
             ForEach(0..<3) { i in
                 Circle()
-                    .fill(Color.secondary)
+                    .fill(colors.secondaryForeground)
                     .frame(width: 6, height: 6)
                     .scaleEffect(bounce ? 1.0 : 0.6)
                     .animation(
@@ -424,6 +429,7 @@ struct TypingIndicator: View {
 }
 
 struct ChatInput: View {
+    @Environment(\.meerBotChatColors) var colors
     @ObservedObject var store: ChatStore
     let primaryColor: Color
     /// Фокус ввода принадлежит экрану целиком (см. `ChatView.inputFocused`).
@@ -457,11 +463,12 @@ struct ChatInput: View {
 
     @ViewBuilder
     private var textField: some View {
+        let prompt = Text("Сообщение…").foregroundColor(colors.secondaryForeground)
         if #available(iOS 16.0, macOS 13.0, *) {
-            TextField("Сообщение…", text: draft, axis: .vertical)
+            TextField("Сообщение…", text: draft, prompt: prompt, axis: .vertical)
                 .lineLimit(1...4)
         } else {
-            TextField("Сообщение…", text: draft)
+            TextField("Сообщение…", text: draft, prompt: prompt)
         }
     }
 
@@ -485,7 +492,7 @@ struct ChatInput: View {
                     .focused($isFocused)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(Color.mbSurfaceSecondary)
+                    .background(colors.secondaryBackground)
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .disabled(store.mode == .closed)
                 Button(action: sendTapped) {
@@ -496,11 +503,12 @@ struct ChatInput: View {
                         .clipShape(Circle())
                 }
                 .disabled(!canSend)
+                .opacity(canSend ? 1 : 0.45)
                 .accessibilityLabel("Отправить")
             }
         }
         .padding(8)
-        .background(Color.mbSurface)
+        .background(colors.background)
         #if canImport(UIKit)
         .sheet(item: $activePicker) { kind in
             switch kind {
@@ -554,14 +562,14 @@ struct ChatInput: View {
                             picks.remove(at: index)
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .foregroundColor(.secondary)
+                                .foregroundColor(colors.secondaryForeground)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Убрать вложение")
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 6)
-                    .background(Color.mbSurfaceSecondary)
+                    .background(colors.secondaryBackground)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .frame(maxWidth: 180)
                 }
@@ -587,7 +595,7 @@ struct ChatInput: View {
         } label: {
             Image(systemName: "paperclip")
                 .font(.system(size: 20))
-                .foregroundColor(.secondary)
+                .foregroundColor(colors.secondaryForeground)
                 .padding(6)
         }
         .disabled(store.mode == .closed || picks.count >= APIClient.maxAttachments)

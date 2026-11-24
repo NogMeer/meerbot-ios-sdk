@@ -3,6 +3,7 @@
 import SwiftUI
 
 struct MessageBubbleView: View {
+    @Environment(\.meerBotChatColors) var colors
     let message: ChatMessage
     /// Повторить отправку ЭТОГО сообщения. `nil` — повтор недоступен (не наша строка).
     ///
@@ -29,7 +30,7 @@ struct MessageBubbleView: View {
                 if let authorName = message.authorName, message.author == "manager" {
                     Text(authorName)
                         .font(.caption2)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(colors.secondaryForeground)
                 }
                 if showsTextBubble {
                     textBubble
@@ -103,10 +104,10 @@ struct MessageBubbleView: View {
     }
 
     private var bubbleBackground: Color {
-        message.role == "user" ? Color.accentColor : Color.mbSurfaceSecondary
+        message.role == "user" ? Color.accentColor : colors.secondaryBackground
     }
 
     private var bubbleForeground: Color {
-        message.role == "user" ? .white : .primary
+        message.role == "user" ? .white : colors.foreground
     }
 }

@@ -122,6 +122,18 @@ struct ContentView: View {
 `MeerBot.shared.preconnect()`. Если `configure` не вызвали, `chatView()` покажет явное
 сообщение об ошибке, а не пустой экран.
 
+Цвета экрана под палитру приложения (с `0.6.0`; без модификатора — системные):
+
+```swift
+MeerBot.shared.chatView(title: "Поддержка", primaryColor: .accentColor) { showChat = false }
+    .meerBotChatColors(
+        background: Color("ChatBackground"),
+        secondaryBackground: Color("ChatBubble"),   // пузыри бота, поле ввода, вложения
+        foreground: .primary,
+        secondaryForeground: .secondary
+    )
+```
+
 Приветствие над пустой лентой задаёт приложение
 (`MeerBot.shared.chatController()?.store.setGreeting("…")`): у мобильного канала серверного
 источника для него нет — `ClientMobileApp` не хранит ни названия чата, ни приветствия.
