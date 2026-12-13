@@ -5,6 +5,7 @@
 
 import Foundation
 import Combine
+import OSLog
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -52,6 +53,9 @@ public final class ChatController: ObservableObject {
     private var pendingIdentityChanges = 0
     /// Сообщение, отправленное, пока применялась смена identity. Уходит сразу после неё.
     private var queuedSend: (text: String, userMessageId: String, uploadIds: [String])?
+    /// Вопросы из кабинета текущего приложения.
+    @Published public private(set) var quickReplies: [QuickReply] = []
+    private var pendingTaps: [String: ChatTap] = [:]
     /// Файлы исходящих сообщений, ещё не загруженные или недогруженные (обрыв на upload).
     /// Ключ — id локальной строки; по нему `retry(messageId:)` повторяет загрузку.
     private var pendingUploads: [String: [OutgoingAttachment]] = [:]
@@ -144,6 +148,9 @@ public final class ChatController: ObservableObject {
             guard let self else { return }
             do {
                 _ = try await self.client.openSession()
+                let replies = await self.client.quickReplies
+                guard self.identityEpoch == epoch else { return }
+                self.quickReplies = replies
                 // Identity сменилась: сброс уже запустил свою попытку, и `startTask` теперь
                 // её — состояние этой, устаревшей, никуда не применяется.
                 guard self.identityEpoch == epoch else { return }
@@ -165,11 +172,46 @@ public final class ChatController: ObservableObject {
         }
     }
 
-    public func send(_ text: String) {
+    public func send(_ text: String) { send(text, tap: nil) }
+
+    public func send(quickReply: QuickReply) {
+        guard quickReplies.contains(quickReply) else { return }
+        send(quickReply.text, tap: .quickReply(quickReply.id))
+    }
+
+    public func reply(messageId: Int, action: MessageAction) {
+        guard action.kind == .reply, store.messages.contains(where: {
+            $0.serverId == messageId && $0.actions.contains(action)
+        }) else { return }
+        send(action.text, tap: .reply(messageId: messageId, buttonId: action.id))
+    }
+
+    public func recordClick(messageId: Int, buttonId: String? = nil, attachmentId: String? = nil) {
+        let epoch = identityEpoch
+        Task {
+            guard identityEpoch == epoch else { return }
+            do {
+                _ = try await client.action(messageId: messageId, buttonId: buttonId, attachmentId: attachmentId)
+            } catch {
+                Logger(subsystem: "MeerBotSDK", category: "actions")
+                    .warning("Не удалось зарегистрировать нажатие: \((error as? MeerBotError)?.code ?? "unknown", privacy: .public)")
+            }
+        }
+    }
+
+    public func rate(messageId: Int, buttonId: String, value: Int) async throws {
+        let epoch = identityEpoch
+        guard let result = try await client.action(messageId: messageId, buttonId: buttonId, value: value),
+              identityEpoch == epoch else { throw MeerBotError.cancelled }
+        store.applyRating(messageId: messageId, buttonId: buttonId, value: result)
+    }
+
+    private func send(_ text: String, tap: ChatTap?) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !store.sending, store.mode != .closed else { return }
         retryableText = nil
         let userMessage = store.appendUserMessage(trimmed)
+        pendingTaps[userMessage.id] = tap
         run(text: trimmed, userMessageId: userMessage.id)
     }
 
@@ -373,6 +415,8 @@ public final class ChatController: ObservableObject {
         queuedSend = nil
         // Файлы прежнего человека не должны пережить смену: его лента стирается ниже.
         pendingUploads.removeAll()
+        quickReplies.removeAll()
+        pendingTaps.removeAll()
         store.resetForIdentityChange()
         isReady = false
         retryableText = nil
@@ -528,7 +572,7 @@ public final class ChatController: ObservableObject {
             var serverFinished = false
             do {
                 for try await event in await self.client.sendMessage(
-                    text, clientMessageId: clientMessageId, uploadIds: uploadIds
+                    text, clientMessageId: clientMessageId, uploadIds: uploadIds, tap: self.pendingTaps[userMessageId]
                 ) {
                     // Смена identity отменяет задачу, но кадр, уже лежащий в буфере потока,
                     // мог бы дойти — в ленту нового пользователя.
@@ -604,6 +648,7 @@ public final class ChatController: ObservableObject {
             else { return false }
             // Сообщение записано. Дальше обрыв уже не повод показывать «не отправлено» без
             // проверки: повтор не создаст второй строки, а ответ может приехать догоном.
+            pendingTaps[userMessageId] = nil
             store.confirmUserMessage(localId: userMessageId, serverId: acceptance.userMessageId)
             return false
         }
@@ -637,7 +682,8 @@ public final class ChatController: ObservableObject {
                     content: message.text,
                     serverId: message.messageId > 0 ? message.messageId : nil,
                     attachments: message.attachments,
-                    buttons: message.buttons
+                    buttons: message.buttons,
+                    actions: message.actions
                 )
                 return false
             }
@@ -837,6 +883,7 @@ public final class ChatController: ObservableObject {
     private func mergeServerPage(_ page: HistoryPage) {
         // Поддержку признаём по НАЛИЧИЮ ключа у строки пользователя (пусть и со значением
         // `null`): по значению старый сервер не отличить от строк, записанных до 0.2.9.
+        if let id = page.conversationId, id > 0, id != conversationId { conversationId = id }
         if page.clientMessageIdsSupported { store.noteClientIdsSupported() }
         var clientIds: [Int: String] = [:]
         for item in page.messages {
@@ -845,6 +892,7 @@ public final class ChatController: ObservableObject {
             }
         }
         store.mergeServerMessages(Self.map(page.messages), clientIds: clientIds)
+        pendingTaps = pendingTaps.filter { !isDelivered($0.key) }
         guard retryableText != nil else { return }
         retryableText = store.messages.last(where: { $0.failed && $0.role == "user" })?.content
     }
@@ -948,7 +996,8 @@ public final class ChatController: ObservableObject {
                 content: item.content,
                 timestamp: item.createdAt ?? Date(),
                 attachments: item.attachments,
-                buttons: item.buttons
+                buttons: item.buttons,
+                actions: item.actions
             )
         }
     }

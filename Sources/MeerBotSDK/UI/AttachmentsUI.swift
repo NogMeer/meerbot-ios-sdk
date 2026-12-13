@@ -101,7 +101,11 @@ import UIKit
 /// Кэш загруженных картинок: ключ — `messageId/mediaId`. Перерисовки ленты (стриминг, тики
 /// таймера) не должны заново дёргать сеть за той же картинкой.
 enum MBMediaImageCache {
-    static let shared = NSCache<NSString, UIImage>()
+    static let shared: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
 }
 
 /// Инлайновая картинка вложения: качается авторизованным запросом (через `load`), кладётся в
@@ -113,6 +117,8 @@ struct AttachmentImageView: View {
     let tint: Color
     let load: MediaLoader
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var phase
     @State private var image: UIImage?
     @State private var failed = false
 
@@ -137,23 +143,34 @@ struct AttachmentImageView: View {
                 .frame(width: 160, height: 120)
             }
         }
-        .task(id: cacheKey) { await loadImage() }
+        .task(id: "\(cacheKey)/\(reduceMotion)/\(phase)") { await loadImage() }
     }
 
     private func loadImage() async {
-        if let cached = MBMediaImageCache.shared.object(forKey: cacheKey) {
-            image = cached
-            return
-        }
+        failed = false
         do {
-            let data = try await load(messageId, attachment.mediaId)
-            if let img = UIImage(data: data) {
-                MBMediaImageCache.shared.setObject(img, forKey: cacheKey)
-                image = img
+            let data: Data
+            if let cached = MBMediaImageCache.shared.object(forKey: cacheKey) {
+                data = cached as Data
             } else {
-                failed = true
+                data = try await load(messageId, attachment.mediaId)
+                try Task.checkCancellation()
+                MBMediaImageCache.shared.setObject(data as NSData, forKey: cacheKey, cost: data.count)
             }
+            guard let media = AnimatedMedia(data: data) else { throw MeerBotError.invalidResponse }
+            let count = media.count
+            var index = 0
+            repeat {
+                guard let frame = await media.frame(at: index) else { throw MeerBotError.invalidResponse }
+                try Task.checkCancellation()
+                image = UIImage(cgImage: frame.image)
+                guard !reduceMotion, phase == .active, count > 1 else { return }
+                try await Task.sleep(nanoseconds: frame.delay)
+                index = (index + 1) % count
+            } while !Task.isCancelled
         } catch {
+            guard !Task.isCancelled else { return }
+            image = nil
             failed = true
         }
     }

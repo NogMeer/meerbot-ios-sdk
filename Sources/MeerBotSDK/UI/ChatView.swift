@@ -62,7 +62,6 @@ public struct ChatView: View {
             MessagesList(
                 store: store,
                 onRetry: { controller.retry(messageId: $0) },
-                loadMedia: { try await controller.loadMedia(messageId: $0, mediaId: $1) },
                 onLoadOlder: { controller.loadOlder() }
             )
                 // ТАП по переписке убирает клавиатуру. Протягивания
@@ -92,6 +91,7 @@ public struct ChatView: View {
                     onRetry: { controller.retry() }
                 )
             }
+            QuickRepliesView(controller: controller)
             ChatInput(
                 store: store,
                 primaryColor: primaryColor,
@@ -102,6 +102,7 @@ public struct ChatView: View {
         }
         .background(colors.background)
         .accentColor(primaryColor)
+        .environmentObject(controller)
         .onAppear { controller.start() }
         .onDisappear { controller.stop() }
     }
@@ -157,8 +158,6 @@ struct MessagesList: View {
     @ObservedObject var store: ChatStore
     /// Тап по недоставленному пузырю — повтор именно этой строки.
     let onRetry: (String) -> Void
-    /// Загрузчик картинок вложений — прокидывается в пузырь.
-    let loadMedia: MediaLoader
     /// Подгрузить страницу более старых сообщений (верх ленты стал виден).
     let onLoadOlder: () -> Void
 
@@ -212,7 +211,6 @@ struct MessagesList: View {
                     failed: store.olderFailed
                 ),
                 onRetry: onRetry,
-                loadMedia: loadMedia,
                 onTopVisible: { visible in
                     topVisible = visible
                     if visible { requestOlder() }
@@ -322,8 +320,6 @@ struct MessagesFeed: View, Equatable {
     /// Состояние подгрузки старых — строка статуса над первым сообщением.
     let older: OlderHistoryState
     let onRetry: (String) -> Void
-    /// Загрузчик картинок вложений. В сравнение не входит (замыкание), как и `onRetry`.
-    let loadMedia: MediaLoader
     /// Верх ленты появился (`true`) / ушёл (`false`) с экрана. Замыкание — вне сравнения.
     let onTopVisible: (Bool) -> Void
     /// «Повторить» после ошибки подгрузки старых. Замыкание — вне сравнения.
@@ -365,8 +361,7 @@ struct MessagesFeed: View, Equatable {
                     MessageBubbleView(
                         message: msg,
                         // Повторяется только своё сообщение: у ответов ассистента повторять нечего.
-                        onRetry: msg.role == "user" ? { onRetry(msg.id) } : nil,
-                        loadMedia: loadMedia
+                        onRetry: msg.role == "user" ? { onRetry(msg.id) } : nil
                     )
                     .id(msg.id)
                 }

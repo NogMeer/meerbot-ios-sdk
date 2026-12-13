@@ -77,6 +77,17 @@ final class MeerBotTests: XCTestCase {
         return try XCTUnwrap(StubURLProtocol.requests(path: registerPath).last?.body)
     }
 
+    func testRegisterIdentityWithoutOpeningChat() async throws {
+        let sdk = makeSDK()
+        let token = makeIdentityJWT(sub: "user-a")
+        stubRegister()
+        let status = try await sdk.registerIdentity(token: token)
+        XCTAssertEqual(status, .verified)
+        XCTAssertEqual(StubURLProtocol.requests(path: registerPath).last?.body?["identityToken"] as? String, token)
+        XCTAssertTrue(StubURLProtocol.requests(path: "/api/v1/mobile/messages").isEmpty)
+        XCTAssertFalse(try XCTUnwrap(sdk.chatController()).isReady)
+    }
+
     // MARK: Порядок
 
     /// `identify(nil)` и следом `identify(B)`, применённые в обратном порядке, оставили бы

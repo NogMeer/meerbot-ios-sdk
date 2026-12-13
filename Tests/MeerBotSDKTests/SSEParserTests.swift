@@ -146,7 +146,7 @@ final class SSEParserTests: XCTestCase {
         XCTAssertTrue(message.buttons.isEmpty)
     }
 
-    /// Кнопка без текста или без схемы в ссылке пропускается; больше трёх — обрезается.
+    /// Кнопка без текста или без схемы в ссылке пропускается; больше шести — обрезается.
     func testНевалидныеКнопкиПропускаютсяИЛишниеОбрезаются() {
         let buttons = MessageButton.parse([
             ["text": "", "url": "https://a.example"],
@@ -156,9 +156,12 @@ final class SSEParserTests: XCTestCase {
             ["text": "2", "url": "https://a.example/2"],
             ["text": "3", "url": "myapp://3"],
             ["text": "4", "url": "https://a.example/4"],
+            ["text": "5", "url": "https://a.example/5"],
+            ["text": "6", "url": "https://a.example/6"],
+            ["text": "7", "url": "https://a.example/7"],
         ])
-        XCTAssertEqual(buttons.map(\.text), ["1", "2", "3"])
-        XCTAssertEqual(buttons.map(\.id), [0, 1, 2])
+        XCTAssertEqual(buttons.map(\.text), ["1", "2", "3", "4", "5", "6"])
+        XCTAssertEqual(buttons.map(\.id), [0, 1, 2, 3, 4, 5])
     }
 
     func testОшибкаСервера() {

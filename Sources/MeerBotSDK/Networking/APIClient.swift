@@ -211,6 +211,7 @@ public struct HistoryMessage: Equatable {
     /// Кнопки-ссылки (рассылка бэкенда приложения, `authorKind == "system"`). Пусто у
     /// остальных сообщений и у старого сервера.
     public let buttons: [MessageButton]
+    public let actions: [MessageAction]
 
     public init(
         id: Int,
@@ -221,7 +222,8 @@ public struct HistoryMessage: Equatable {
         authorName: String? = nil,
         clientMessageId: String? = nil,
         attachments: [Attachment] = [],
-        buttons: [MessageButton] = []
+        buttons: [MessageButton] = [],
+        actions: [MessageAction]? = nil
     ) {
         self.id = id
         self.role = role
@@ -232,12 +234,14 @@ public struct HistoryMessage: Equatable {
         self.clientMessageId = clientMessageId
         self.attachments = attachments
         self.buttons = buttons
+        self.actions = actions ?? MessageAction.legacy(buttons)
     }
 }
 
 /// Страница истории. `mode` отдаёт тот же роут: два эндпоинта одного канала не имеют права
 /// разойтись в том, кто сейчас отвечает пользователю.
 public struct HistoryPage: Equatable {
+    public let conversationId: Int?
     public let messages: [HistoryMessage]
     public let hasMore: Bool
     public let mode: ChatMode
@@ -253,8 +257,10 @@ public struct HistoryPage: Equatable {
         messages: [HistoryMessage],
         hasMore: Bool,
         mode: ChatMode,
+        conversationId: Int? = nil,
         clientMessageIdsSupported: Bool = false
     ) {
+        self.conversationId = conversationId
         self.messages = messages
         self.hasMore = hasMore
         self.mode = mode
@@ -474,6 +480,7 @@ public actor APIClient {
 
     /// Диалог текущей сессии. Приходит событием `meta`; в запросы НЕ уходит — сервер резолвит
     /// тред по паре (приложение, устройство).
+    public private(set) var quickReplies: [QuickReply] = []
     public private(set) var conversationId: Int?
     /// id последнего известного сообщения — точка догона после обрыва.
     public private(set) var lastMessageId: Int?
@@ -590,6 +597,7 @@ public actor APIClient {
             break
         }
         generation += 1
+        quickReplies = []
         // Диалог, курсор и статус описывают прежнего человека.
         conversationId = nil
         lastMessageId = nil
@@ -702,6 +710,13 @@ public actor APIClient {
             jwt = token
             jwtExpiresAt = Date().addingTimeInterval(TimeInterval(expiresIn))
             identityStatus = status
+            let chat = json["chat"] as? [String: Any]
+            let replies = chat?["quickReplies"] as? [[String: Any]] ?? []
+            quickReplies = replies.compactMap { item in
+                guard let id = item["id"] as? String, !id.isEmpty,
+                      let text = item["text"] as? String, !text.isEmpty else { return nil }
+                return QuickReply(id: id, text: text)
+            }
         }
 
         // Сервер 0.2.9+ присылает `unlinked` всегда — само его наличие значит «выход принят»
@@ -802,7 +817,8 @@ public actor APIClient {
                 authorName: item["authorName"] as? String,
                 clientMessageId: item["clientMessageId"] as? String,
                 attachments: (item["attachments"] as? [[String: Any]]).map(Attachment.parse) ?? [],
-                buttons: (item["buttons"] as? [[String: Any]]).map(MessageButton.parse) ?? []
+                buttons: (item["buttons"] as? [[String: Any]]).map(MessageButton.parse) ?? [],
+                actions: MessageAction.parse(item["buttons"] as? [[String: Any]] ?? [])
             )
         }
         // Страница старых (`before`) курсор догона не двигает: он — самое новое сообщение.
@@ -812,8 +828,24 @@ public actor APIClient {
             messages: messages,
             hasMore: (json["hasMore"] as? Bool) ?? false,
             mode: ChatMode(rawValue: (json["mode"] as? String) ?? "") ?? .ai,
+            conversationId: json["conversationId"] as? Int,
             clientMessageIdsSupported: clientIdsSupported
         )
+    }
+
+    func action(messageId: Int, buttonId: String? = nil, attachmentId: String? = nil, value: Int? = nil) async throws -> Int? {
+        var request = makeRequest(path: "/api/v1/mobile/actions", method: "POST")
+        request.setValue("Bearer \(try await validToken())", forHTTPHeaderField: "Authorization")
+        var body: [String: Any] = ["type": value == nil ? "click" : "rating", "messageId": messageId]
+        body["buttonId"] = buttonId
+        body["attachmentId"] = attachmentId
+        body["value"] = value
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let data = try await performAuthorized(request, acceptRatingConflict: value != nil)
+        guard value != nil else { return nil }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rating = json["value"] as? Int, (1...5).contains(rating) else { throw MeerBotError.invalidResponse }
+        return rating
     }
 
     // MARK: Вложения
@@ -908,15 +940,17 @@ public actor APIClient {
     func sendMessage(
         _ text: String,
         clientMessageId: String?,
-        uploadIds: [String] = []
+        uploadIds: [String] = [],
+        tap: ChatTap? = nil
     ) -> AsyncThrowingStream<StreamEvent, Error> {
-        stream(text: text, clientMessageId: clientMessageId, uploadIds: uploadIds) { $0 }
+        stream(text: text, clientMessageId: clientMessageId, uploadIds: uploadIds, tap: tap) { $0 }
     }
 
     private func stream<Element: Sendable>(
         text: String,
         clientMessageId: String?,
         uploadIds: [String],
+        tap: ChatTap? = nil,
         map: @escaping @Sendable (StreamEvent) -> Element?
     ) -> AsyncThrowingStream<Element, Error> {
         AsyncThrowingStream { continuation in
@@ -926,6 +960,7 @@ public actor APIClient {
                         text: text,
                         clientMessageId: clientMessageId,
                         uploadIds: uploadIds,
+                        tap: tap,
                         allowRetry: true
                     ) { event in
                         if let element = map(event) { continuation.yield(element) }
@@ -945,6 +980,7 @@ public actor APIClient {
         text: String,
         clientMessageId: String?,
         uploadIds: [String],
+        tap: ChatTap?,
         allowRetry: Bool,
         allowUnavailableRetry: Bool = true,
         yield: (StreamEvent) -> Void
@@ -954,7 +990,12 @@ public actor APIClient {
         request.setValue("Bearer \(try await validToken())", forHTTPHeaderField: "Authorization")
         // Тело — текст, идентификатор отправки и id загруженных вложений: диалог выбирает сервер
         // по устройству из токена. `message` может быть пустым, если есть `uploadIds`.
-        var body: [String: Any] = ["message": text]
+        var body: [String: Any] = [:]
+        switch tap {
+        case let .reply(messageId, buttonId): body["button"] = ["messageId": messageId, "buttonId": buttonId]
+        case let .quickReply(id): body["quickReplyId"] = id
+        case nil: body["message"] = text
+        }
         if let clientMessageId { body["clientMessageId"] = clientMessageId }
         if !uploadIds.isEmpty { body["uploadIds"] = uploadIds }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -984,6 +1025,7 @@ public actor APIClient {
                     text: text,
                     clientMessageId: clientMessageId,
                     uploadIds: uploadIds,
+                    tap: tap,
                     allowRetry: false,
                     allowUnavailableRetry: allowUnavailableRetry,
                     yield: yield
@@ -998,6 +1040,7 @@ public actor APIClient {
                     text: text,
                     clientMessageId: clientMessageId,
                     uploadIds: uploadIds,
+                    tap: tap,
                     allowRetry: allowRetry,
                     allowUnavailableRetry: false,
                     yield: yield
@@ -1082,7 +1125,7 @@ public actor APIClient {
     ///
     /// `retryingUnavailable` — один повтор на 503 (`Retry-After`). Включается там, где повтор
     /// не может продублировать запись: регистрация идемпотентна по `installationId`.
-    private func perform(_ request: URLRequest, retryingUnavailable: Bool = false) async throws -> Data {
+    private func perform(_ request: URLRequest, retryingUnavailable: Bool = false, acceptRatingConflict: Bool = false) async throws -> Data {
         let data: Data
         let response: URLResponse
         do {
@@ -1099,6 +1142,8 @@ public actor APIClient {
                 try await Self.waitBeforeUnavailableRetry(http)
                 return try await perform(request, retryingUnavailable: false)
             }
+            if acceptRatingConflict, http.statusCode == 409,
+               Self.decodeError(status: 409, data: data).code == "already_rated" { return data }
             throw Self.decodeError(status: http.statusCode, data: data)
         }
         return data
@@ -1130,9 +1175,9 @@ public actor APIClient {
 
     /// Запрос с Authorization: 401 по протухшему JWT или снятому устройству обновляет сессию
     /// и повторяется один раз.
-    private func performAuthorized(_ request: URLRequest, allowRetry: Bool = true) async throws -> Data {
+    private func performAuthorized(_ request: URLRequest, allowRetry: Bool = true, acceptRatingConflict: Bool = false) async throws -> Data {
         do {
-            return try await perform(request)
+            return try await perform(request, acceptRatingConflict: acceptRatingConflict)
         } catch let error as MeerBotError {
             guard
                 allowRetry,
@@ -1143,7 +1188,7 @@ public actor APIClient {
             invalidateToken()
             var retry = request
             retry.setValue("Bearer \(try await validToken())", forHTTPHeaderField: "Authorization")
-            return try await performAuthorized(retry, allowRetry: false)
+            return try await performAuthorized(retry, allowRetry: false, acceptRatingConflict: acceptRatingConflict)
         }
     }
 

@@ -354,3 +354,91 @@ final class AttachmentsTests: XCTestCase {
         XCTAssertEqual(AttachmentKind.classify("APPLICATION/OCTET-STREAM"), "document")
     }
 }
+
+extension AttachmentsTests {
+    func testInteractiveBroadcastAndThread() async throws {
+        StubURLProtocol.enqueue(path: registerPath, .json([
+            "deviceId": "42", "jwt": "jwt-1", "expiresIn": 900,
+            "chat": ["quickReplies": [["id": "faq", "text": "Вопрос"]]]
+        ]))
+        StubURLProtocol.enqueue(path: messagesPath, .json([
+            "conversationId": 24,
+            "messages": [[
+                "id": 20, "role": "system", "authorKind": "system", "content": "",
+                "attachments": [["mediaId": "b", "kind": "image", "link": "myapp://offer"]],
+                "buttons": [
+                    ["id": "a", "type": "reply", "text": "Да"],
+                    ["id": "r", "type": "rating", "scale": "thumbs", "value": 5],
+                    ["id": "s", "type": "link", "url": "javascript:bad", "text": "Bad"]
+                ]
+            ]]
+        ]))
+        let client = makeClient()
+        let page = try await client.history()
+        let replies = await client.quickReplies
+        XCTAssertEqual(replies.map(\.id), ["faq"])
+        XCTAssertEqual(page.conversationId, 24)
+        let message = try XCTUnwrap(page.messages.first)
+        XCTAssertEqual(message.attachments.first?.link?.absoluteString, "myapp://offer")
+        XCTAssertEqual(message.actions.map(\.kind), [.reply, .rating(scale: .thumbs, value: 5)])
+        XCTAssertEqual(message.actions.map(\.id), ["a", "r"])
+        XCTAssertTrue(message.buttons.isEmpty)
+    }
+
+    func testRatingConflictReturnsSavedScoreAndClickUsesMediaId() async throws {
+        let path = "/api/v1/mobile/actions"
+        stubRegister()
+        StubURLProtocol.enqueue(path: path, .json(["error": ["code": "already_rated", "message": "Оценено"], "value": 4], status: 409))
+        StubURLProtocol.enqueue(path: path, StubResponse(status: 204))
+        let client = makeClient()
+        let value = try await client.action(messageId: 5, buttonId: "r", value: 2)
+        XCTAssertEqual(value, 4)
+        _ = try await client.action(messageId: 5, attachmentId: "banner")
+        let requests = StubURLProtocol.requests(path: path)
+        XCTAssertEqual(requests.first?.body?["type"] as? String, "rating")
+        XCTAssertEqual(requests.first?.body?["value"] as? Int, 2)
+        XCTAssertEqual(requests.last?.body?["type"] as? String, "click")
+        XCTAssertEqual(requests.last?.body?["attachmentId"] as? String, "banner")
+        XCTAssertNil(requests.last?.body?["buttonId"])
+    }
+
+    func testStreamTapCarriesOnlyReferenceAfterReconnect() async throws {
+        stubRegister()
+        StubURLProtocol.enqueue(path: streamPath, .json(["error": ["code": "jwt_expired", "message": "Expired"]], status: 401))
+        stubRegister()
+        StubURLProtocol.enqueue(path: streamPath, .sse("data: [DONE]\n\n"))
+        StubURLProtocol.enqueue(path: streamPath, .sse("data: [DONE]\n\n"))
+        let client = makeClient()
+        let reply = await collectInternal(client.sendMessage("Да", clientMessageId: clientId, tap: .reply(messageId: 42, buttonId: "abc")))
+        XCTAssertNil(reply.error)
+        let quick = await collectInternal(client.sendMessage("Вопрос", clientMessageId: nil, tap: .quickReply("faq")))
+        XCTAssertNil(quick.error)
+        let requests = StubURLProtocol.requests(path: streamPath)
+        XCTAssertEqual(requests.count, 3)
+        for request in requests.prefix(2) {
+            let button = request.body?["button"] as? [String: Any]
+            XCTAssertEqual(button?["messageId"] as? Int, 42)
+            XCTAssertEqual(button?["buttonId"] as? String, "abc")
+            XCTAssertNil(request.body?["message"])
+            XCTAssertEqual(request.body?["clientMessageId"] as? String, clientId)
+        }
+        XCTAssertEqual(requests.last?.body?["quickReplyId"] as? String, "faq")
+    }
+
+    func testGifAndWebPHaveDistinctFrames() async throws {
+        // Два кадра, красный и синий, 4×4 по 100 мс.
+        for fixture in [
+            "R0lGODlhBAAEAPAAAP8AAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAABAAEAAACBISPCQUAIfkEAAoAAAAsAAAAAAQABACAAAD/AAAAAgSEjwkFADs=",
+            "UklGRsAAAABXRUJQVlA4WAoAAAACAAAAAwAAAwAAQU5JTQYAAAD/////AABBTk1GSAAAAAAAAAAAAAMAAAMAAGQAAAJWUDggMAAAANABAJ0BKgQABAACADQloAJ0ugH4AAOwAP7wxAv/ILlhdcjX/yA/5Af8gP/48gAAAEFOTUZEAAAAAAAAAAAAAwAAAwAAZAAAAFZQOCAsAAAAlAEAnQEqBAAEAAAANCWgAnS6AAOYAP75k2//kB//kB//kB//ID/iF3sgMAA="
+        ] {
+            let media = try XCTUnwrap(AnimatedMedia(data: try XCTUnwrap(Data(base64Encoded: fixture))))
+            let count = await media.count
+            XCTAssertEqual(count, 2)
+            let first = await media.frame(at: 0)
+            let second = await media.frame(at: 1)
+            XCTAssertEqual(first?.delay, 100_000_000)
+            XCTAssertNotEqual(try XCTUnwrap(first?.image.dataProvider?.data) as Data,
+                              try XCTUnwrap(second?.image.dataProvider?.data) as Data)
+        }
+    }
+}

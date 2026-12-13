@@ -47,6 +47,7 @@ public struct Attachment: Identifiable, Equatable, Sendable {
     public let width: Int?
     public let height: Int?
     public let duration: Int?
+    public let link: URL?
 
     public init(
         mediaId: String,
@@ -57,7 +58,8 @@ public struct Attachment: Identifiable, Equatable, Sendable {
         width: Int? = nil,
         height: Int? = nil,
         duration: Int? = nil,
-        id: String? = nil
+        id: String? = nil,
+        link: URL? = nil
     ) {
         self.mediaId = mediaId
         self.id = id ?? (mediaId.isEmpty ? UUID().uuidString : mediaId)
@@ -68,6 +70,7 @@ public struct Attachment: Identifiable, Equatable, Sendable {
         self.width = width
         self.height = height
         self.duration = duration
+        self.link = kind == "image" ? link : nil
     }
 
     /// Разбор массива вложений из ответа сервера (история и `manager_message`). Запись без
@@ -84,7 +87,8 @@ public struct Attachment: Identifiable, Equatable, Sendable {
                 size: (item["size"] as? Int) ?? 0,
                 width: item["width"] as? Int,
                 height: item["height"] as? Int,
-                duration: item["duration"] as? Int
+                duration: item["duration"] as? Int,
+                link: MessageAction.link(item["link"])
             )
         }
     }
@@ -107,25 +111,15 @@ public struct MessageButton: Identifiable, Equatable, Sendable {
         self.url = url
     }
 
-    /// Сколько кнопок рисует SDK — столько же принимает сервер.
-    static let maxCount = 3
-
-    /// Разбор `buttons` из истории и `manager_message`. Запись без текста или с нераспознаваемой
-    /// ссылкой пропускается: кнопка, которая ничего не открывает, хуже её отсутствия.
+    /// Совместимость с 0.7: старые потребители видят только ссылки.
     static func parse(_ raw: [[String: Any]]) -> [MessageButton] {
-        var out: [MessageButton] = []
-        for item in raw {
-            guard
-                let text = item["text"] as? String,
-                !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                let rawUrl = item["url"] as? String,
-                let url = URL(string: rawUrl),
-                let scheme = url.scheme, !scheme.isEmpty
-            else { continue }
-            out.append(MessageButton(id: out.count, text: text, url: url))
-            if out.count == maxCount { break }
+        var links: [MessageButton] = []
+        for action in MessageAction.parse(raw) {
+            if case let .link(url) = action.kind {
+                links.append(MessageButton(id: links.count, text: action.text, url: url))
+            }
         }
-        return out
+        return links
     }
 }
 
@@ -165,8 +159,9 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     /// Вложения сообщения. У исходящего — сперва локальные превью (mediaId пуст), затем
     /// серверные (их проставляет слияние истории). У входящего/менеджерского — серверные.
     public var attachments: [Attachment]
-    /// Кнопки-ссылки под пузырём (до 3). Сегодня их несёт только рассылка (`role == "system"`).
+    /// Кнопки-ссылки под пузырём (до 6). Сегодня их несёт только рассылка (`role == "system"`).
     public var buttons: [MessageButton]
+    public var actions: [MessageAction]
 
     /// Сообщение — рассылка бэкенда приложения, а не реплика бота или оператора.
     public var isBroadcast: Bool { role == "system" && author == "system" }
@@ -182,7 +177,8 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         failed: Bool = false,
         timestamp: Date = Date(),
         attachments: [Attachment] = [],
-        buttons: [MessageButton] = []
+        buttons: [MessageButton] = [],
+        actions: [MessageAction]? = nil
     ) {
         self.id = id
         self.serverId = serverId
@@ -195,6 +191,7 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         self.timestamp = timestamp
         self.attachments = attachments
         self.buttons = buttons
+        self.actions = actions ?? MessageAction.legacy(buttons)
     }
 }
 
@@ -368,7 +365,8 @@ public final class ChatStore: ObservableObject {
         content: String,
         serverId: Int? = nil,
         attachments: [Attachment] = [],
-        buttons: [MessageButton] = []
+        buttons: [MessageButton] = [],
+        actions: [MessageAction]? = nil
     ) {
         // Повторное событие (переподключение потока) или строка, уже пришедшая догоном.
         if let serverId, messages.contains(where: { $0.serverId == serverId }) { return }
@@ -379,9 +377,17 @@ public final class ChatStore: ObservableObject {
                 author: "system",
                 content: content,
                 attachments: attachments,
-                buttons: buttons
+                buttons: buttons,
+                actions: actions
             )
         )
+    }
+
+    func applyRating(messageId: Int, buttonId: String, value: Int) {
+        guard let index = messages.firstIndex(where: { $0.serverId == messageId }),
+              let position = messages[index].actions.firstIndex(where: { $0.id == buttonId }),
+              case let .rating(scale, _) = messages[index].actions[position].kind else { return }
+        messages[index].actions[position].kind = .rating(scale: scale, value: value)
     }
 
     /// Пометить сообщение недоставленным (обрыв сети) либо снять пометку при повторе.

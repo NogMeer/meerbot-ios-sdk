@@ -13,7 +13,7 @@ import Foundation
 import SwiftUI
 
 public enum MeerBotPlatform {
-    public static let version = "0.7.0"
+    public static let version = "0.8.0"
     public static let apiBaseUrl = "https://meerbot.ru"
 }
 
@@ -168,6 +168,22 @@ public final class MeerBot {
             controller: controller,
             resetsFeed: change != .refresh
         )
+    }
+
+    /// Для адресных рассылок до первого открытия чата. Не запускает опрос ленты.
+    /// Если за время регистрации сменился пользователь, результат уже неактуален.
+    public func registerIdentity(token: String) async throws -> IdentityStatus {
+        guard let client, !token.isEmpty else { throw MeerBotError.invalidResponse }
+        try Task.checkCancellation()
+        identify(token: token)
+        let change = identityTask
+        await change?.value
+        guard self.client === client, identityTask == change else { throw MeerBotError.cancelled }
+        try Task.checkCancellation()
+        _ = try await client.validToken()
+        let status = await client.identityStatus
+        guard self.client === client, identityTask == change else { throw MeerBotError.cancelled }
+        return status
     }
 
     /// Сравнить с тем, кто применён последним (между запусками — по хэшу на диске), и

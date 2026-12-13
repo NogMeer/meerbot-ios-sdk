@@ -42,6 +42,7 @@ public struct ManagerMessage: Equatable, Sendable {
     public var role: String = "assistant"
     /// Кнопки-ссылки (только у рассылки).
     public var buttons: [MessageButton] = []
+    public var actions: [MessageAction] = []
 
     /// Рассылка бэкенда приложения — рисуется служебным сообщением, а не репликой оператора.
     public var isBroadcast: Bool { role == "system" }
@@ -115,7 +116,8 @@ extension ChatStreamEvent {
                     authorName: json?["authorName"] as? String,
                     attachments: attachments,
                     role: (json?["role"] as? String) == "system" ? "system" : "assistant",
-                    buttons: buttons
+                    buttons: buttons,
+                    actions: MessageAction.parse(json?["buttons"] as? [[String: Any]] ?? [])
                 )
             )
 
