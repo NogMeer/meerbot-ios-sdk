@@ -1455,6 +1455,56 @@ extension ChatControllerTests {
         XCTAssertTrue(controller.store.messages.isEmpty)
     }
 
+    func testQuickRepliesRemainAfterFailedSendAndHideOnRetrySuccess() async throws {
+        StubURLProtocol.enqueue(path: registerPath, .json([
+            "deviceId": "42", "jwt": "jwt-1", "expiresIn": 900,
+            "chat": ["quickReplies": [["id": "faq", "text": "Вопрос"]]]
+        ]))
+        stubHistory([row(10)])
+        stubHistory([row(42)])
+        var dropped = StubResponse.sse("")
+        dropped.failure = URLError(.networkConnectionLost)
+        StubURLProtocol.enqueue(path: streamPath, dropped, .sse("data: [DONE]\n\n"))
+        let controller = makeController()
+        defer { controller.stop() }
+        controller.start()
+        try await waitUntil("истории и кнопок") { controller.isReady }
+        let reply = try XCTUnwrap(controller.quickReplies.first)
+        controller.send(quickReply: reply)
+        try await waitUntil("ошибки до приёма") { controller.retryableText == reply.text }
+        XCTAssertFalse(controller.sentSinceOpening)
+        XCTAssertEqual(controller.quickReplies, [reply])
+        XCTAssertTrue(controller.isReady)
+        XCTAssertFalse(controller.store.sending)
+        controller.retry()
+        try await waitUntil("сверки после повтора") { controller.store.lastServerMessageId == 42 }
+        XCTAssertTrue(controller.sentSinceOpening)
+        XCTAssertEqual(StubURLProtocol.requests(path: streamPath).map { $0.body?["quickReplyId"] as? String }, ["faq", "faq"])
+    }
+
+    func testHistoryConfirmsThisOpeningsSendAfterConnectionLoss() async throws {
+        stubRegister()
+        stubHistory()
+        StubURLProtocol.enqueue(path: messagesPath, echoingHistory([
+            ["id": 501, "role": "user", "content": "Вопрос", "clientMessageId": "$CLIENT_ID", "createdAt": now()],
+            ["id": 502, "role": "assistant", "content": "Ответ", "createdAt": now()]
+        ]))
+        var dropped = StubResponse.sse("")
+        dropped.failure = URLError(.networkConnectionLost)
+        StubURLProtocol.enqueue(path: streamPath, dropped)
+        let controller = makeController()
+        defer { controller.stop() }
+        controller.start()
+        try await waitUntil("истории") { controller.isReady }
+        controller.send("Вопрос")
+        try await waitUntil("ошибки до приёма") { controller.retryableText != nil }
+        XCTAssertFalse(controller.sentSinceOpening)
+        controller.refresh()
+        try await waitUntil("подтверждения из истории") { controller.store.lastServerMessageId == 502 }
+        XCTAssertNil(controller.retryableText)
+        XCTAssertTrue(controller.sentSinceOpening)
+    }
+
     func testQuickRepliesHiddenUntilReopenAfterSend() async throws {
         stubRegister()
         stubHistory()

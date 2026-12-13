@@ -59,6 +59,9 @@ public final class ChatController: ObservableObject {
     private var queuedSend: (text: String, userMessageId: String, uploadIds: [String])?
     /// Вопросы из кабинета текущего приложения.
     @Published public private(set) var quickReplies: [QuickReply] = []
+    // В истории могут прийти подтверждения отправок с прошлого открытия чата.
+    // Скрываем кнопки только при подтверждении попытки из текущего открытия.
+    private var awaitingDelivery = Set<String>()
     private var pendingTaps: [String: ChatTap] = [:]
     /// Файлы исходящих сообщений, ещё не загруженные или недогруженные (обрыв на upload).
     /// Ключ — id локальной строки; по нему `retry(messageId:)` повторяет загрузку.
@@ -131,7 +134,10 @@ public final class ChatController: ObservableObject {
     /// Зарегистрировать устройство и подтянуть историю треда.
     public func start() {
         let reopening = !screenVisible
-        if reopening { sentSinceOpening = false }
+        if reopening {
+            awaitingDelivery.removeAll()
+            sentSinceOpening = false
+        }
         screenVisible = true
         // Показ экрана — явное действие: даём догону ещё одну попытку.
         catchUpSuspended = false
@@ -404,6 +410,7 @@ public final class ChatController: ObservableObject {
         screenVisible = false
         screenRevision += 1
         sentSinceOpening = false
+        awaitingDelivery.removeAll()
         store.retainTail(Self.initialHistoryLimit)
         store.setLoadingOlder(false)
         stopPolling()
@@ -448,6 +455,7 @@ public final class ChatController: ObservableObject {
         pendingUploads.removeAll()
         quickReplies.removeAll()
         sentSinceOpening = false
+        awaitingDelivery.removeAll()
         pendingTaps.removeAll()
         store.resetForIdentityChange()
         isReady = false
@@ -589,6 +597,7 @@ public final class ChatController: ObservableObject {
         streamTask?.cancel()
         store.setError(nil)
         store.setSending(true)
+        if !sentSinceOpening { awaitingDelivery.insert(userMessageId) }
         let placeholder = store.appendAssistantPlaceholder()
 
         let epoch = identityEpoch
@@ -680,7 +689,7 @@ public final class ChatController: ObservableObject {
             else { return false }
             // Сообщение записано. Дальше обрыв уже не повод показывать «не отправлено» без
             // проверки: повтор не создаст второй строки, а ответ может приехать догоном.
-            sentSinceOpening = true
+            confirmDelivery(userMessageId)
             pendingTaps[userMessageId] = nil
             store.confirmUserMessage(localId: userMessageId, serverId: acceptance.userMessageId)
             return false
@@ -702,7 +711,7 @@ public final class ChatController: ObservableObject {
             return false
 
         case .done:
-            sentSinceOpening = true
+            confirmDelivery(userMessageId)
             store.finalizeAssistant(id: placeholderId)
             store.dropEmptyPlaceholder(id: placeholderId)
             store.setSending(false)
@@ -904,6 +913,12 @@ public final class ChatController: ObservableObject {
         settleUndelivered(text: text, userMessageId: userMessageId, applyBanner: current)
     }
 
+    private func confirmDelivery(_ id: String) {
+        guard awaitingDelivery.contains(id) else { return }
+        sentSinceOpening = true
+        awaitingDelivery.removeAll()
+    }
+
     /// Сервер узнал в строке своё сообщение (слияние проставило ей серверный id).
     private func isDelivered(_ userMessageId: String) -> Bool {
         store.messages.first(where: { $0.id == userMessageId })?.serverId != nil
@@ -926,6 +941,10 @@ public final class ChatController: ObservableObject {
             }
         }
         store.mergeServerMessages(Self.map(page.messages), clientIds: clientIds)
+        if !awaitingDelivery.isEmpty,
+           let row = store.messages.first(where: { $0.serverId != nil && awaitingDelivery.contains($0.id) }) {
+            confirmDelivery(row.id)
+        }
         pendingTaps = pendingTaps.filter { !isDelivered($0.key) }
         guard retryableText != nil else { return }
         retryableText = store.messages.last(where: { $0.failed && $0.role == "user" })?.content
