@@ -567,6 +567,18 @@ public final class ChatStore: ObservableObject {
         }
     }
 
+    /// При закрытии оставляем в памяти последние строки и всё, что ждёт подтверждения.
+    /// Курсор новых сообщений не меняется, обрезанное можно снова получить через before.
+    func retainTail(_ count: Int) {
+        let confirmed = messages.filter { $0.serverId != nil && !$0.failed && !$0.streaming }
+        guard confirmed.count > count else { return }
+        let removed = Set(confirmed.dropLast(count).map(\.id))
+        messages.removeAll { removed.contains($0.id) }
+        idConfirmed.subtract(removed)
+        for id in removed { echoFloors[id] = nil }
+        hasOlder = true
+    }
+
     public func resetForLogout() {
         resetForIdentityChange()
         greeting = nil

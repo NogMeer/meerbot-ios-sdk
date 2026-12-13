@@ -122,7 +122,7 @@ public struct QuickRepliesView: View {
         self.store = controller.store
     }
     public var body: some View {
-        if !controller.quickReplies.isEmpty && store.mode == .ai {
+        if controller.isReady && !controller.sentSinceOpening && !controller.quickReplies.isEmpty && store.mode != .closed {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack {
                     ForEach(controller.quickReplies) { reply in

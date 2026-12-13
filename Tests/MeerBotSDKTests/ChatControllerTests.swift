@@ -42,7 +42,9 @@ final class ChatControllerTests: XCTestCase {
     }
 
     private func makeController() -> ChatController {
-        ChatController(client: makeClient())
+        let controller = ChatController(client: makeClient())
+        addTeardownBlock { @MainActor [weak controller] in controller?.stop() }
+        return controller
     }
 
     private func stubRegister() {
@@ -126,10 +128,12 @@ final class ChatControllerTests: XCTestCase {
         StubURLProtocol.requests(path: messagesPath).map { $0.url.query ?? "" }.filter { $0.contains("before=") }
     }
 
-    func testСтартГрузитТолькоХвостИзТрёхСообщений() async throws {
+    func testСтартГрузитТолькоПоследнююСтраницу() async throws {
         let controller = try await startedWithTail(then: .json(["messages": [], "hasMore": false, "mode": "ai"]))
 
         XCTAssertTrue(controller.store.hasOlder, "hasMore хвоста — «выше есть старее»")
+        XCTAssertEqual(ChatController.initialHistoryLimit, 30)
+        XCTAssertEqual(ChatController.olderPageLimit, 30)
         let query = StubURLProtocol.requests(path: messagesPath).first?.url.query ?? ""
         XCTAssertTrue(query.contains("limit=\(ChatController.initialHistoryLimit)"), query)
         XCTAssertFalse(query.contains("since=") || query.contains("before="), query)
@@ -1400,11 +1404,80 @@ final class ChatControllerTests: XCTestCase {
 
         controller.refresh()
 
-        try await waitUntil("сброса ленты прежней строки") {
+        // После сброса по смене устройства выполняется четвёртый запрос без курсора.
+        // Иначе он мог попасть в очередь следующего теста уже после reset().
+        try await waitUntil("сброса ленты прежней строки и перечитывания нового треда") {
             self.contents(controller) == ["новое сообщение"]
+                && StubURLProtocol.completed(path: self.messagesPath) == 4
         }
         XCTAssertEqual(controller.store.messages.first?.failed, true, "сообщение осталось с «Повторить»")
         XCTAssertNil(controller.store.messages.first?.serverId, "серверный id прежней строки снят")
         XCTAssertEqual(controller.retryableText, "новое сообщение")
+    }
+}
+
+extension ChatControllerTests {
+    func testPollingDoesNotKeepReleasedControllerAlive() async throws {
+        stubRegister()
+        stubHistory()
+        var controller: ChatController? = makeController()
+        let released = { [weak controller] in controller == nil }
+        controller?.start()
+        try await waitUntil("регистрации") { controller?.isReady == true }
+        controller = nil
+        try await waitUntil("освобождения контроллера") { released() }
+    }
+
+    func testTailCachePreservesFailedRowsAndLoadsLatestAfterLongPause() async throws {
+        stubRegister()
+        StubURLProtocol.enqueue(path: messagesPath,
+            .json(["messages": (31...60).map(row), "hasMore": true]),
+            .json(["messages": (1...30).map(row), "hasMore": false]),
+            .json(["messages": (301...330).map(row), "hasMore": true]))
+        let controller = makeController()
+        defer { controller.stop() }
+        controller.start()
+        try await waitUntil("истории") { controller.isReady }
+        controller.loadOlder()
+        try await waitUntil("старых") { controller.store.messages.count == 60 }
+        let failed = controller.store.appendUserMessage("жду подтверждения")
+        controller.store.setFailed(id: failed.id, true)
+        controller.stop()
+        XCTAssertEqual(controller.store.messages.compactMap(\.serverId), Array(31...60))
+        XCTAssertEqual(controller.store.lastServerMessageId, 60)
+        XCTAssertTrue(controller.store.hasOlder)
+        controller.start()
+        XCTAssertEqual(controller.store.messages.count, 31)
+        try await waitUntil("нового хвоста") { controller.store.lastServerMessageId == 330 }
+        XCTAssertEqual(controller.store.messages.compactMap(\.serverId), Array(301...330))
+        XCTAssertTrue(controller.store.messages.contains { $0.id == failed.id && $0.failed })
+        controller.beginIdentityChange()
+        XCTAssertTrue(controller.store.messages.isEmpty)
+    }
+
+    func testQuickRepliesHiddenUntilReopenAfterSend() async throws {
+        stubRegister()
+        stubHistory()
+        // После DONE идёт обязательная сверка с сервером. Дожидаемся именно её,
+        // иначе проверка немедленного закрытия посчитала бы запрос сверки за открытие.
+        stubHistory([row(42)])
+        StubURLProtocol.enqueue(path: streamPath, .sse("data: [DONE]\n\n"))
+        let controller = makeController()
+        defer { controller.stop() }
+        controller.start()
+        try await waitUntil("открытия") { controller.isReady }
+        XCTAssertFalse(controller.sentSinceOpening)
+        controller.send("Да")
+        try await waitUntil("отправки") { !controller.store.sending }
+        XCTAssertTrue(controller.sentSinceOpening)
+        try await waitUntil("сверки отправки") { controller.store.lastServerMessageId == 42 }
+        controller.stop()
+        let requests = StubURLProtocol.requests(path: messagesPath).count
+        controller.start()
+        XCTAssertFalse(controller.sentSinceOpening)
+        controller.stop()
+        // Закрыли до старта задачи. Она не должна даже начать новый запрос.
+        await Task.yield()
+        XCTAssertEqual(StubURLProtocol.requests(path: messagesPath).count, requests)
     }
 }

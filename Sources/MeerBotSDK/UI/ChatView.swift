@@ -59,11 +59,15 @@ public struct ChatView: View {
                 )
                 Divider()
             }
-            MessagesList(
-                store: store,
-                onRetry: { controller.retry(messageId: $0) },
-                onLoadOlder: { controller.loadOlder() }
-            )
+            if !controller.isReady && store.messages.isEmpty {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .opacity(store.connectionError == nil ? 1 : 0)
+            } else {
+                MessagesList(
+                    store: store,
+                    onRetry: { controller.retry(messageId: $0) },
+                    onLoadOlder: { controller.loadOlder() }
+                )
                 // ТАП по переписке убирает клавиатуру. Протягивания
                 // (`scrollDismissesKeyboard`) недостаточно: оно требует, чтобы списку было
                 // куда прокручиваться, а в свежем диалоге сообщений одно-два — тянуть
@@ -74,6 +78,7 @@ public struct ChatView: View {
                 // которому целится человек, — не доходил бы до жеста.
                 .contentShape(Rectangle())
                 .onTapGesture { inputFocused = false }
+            }
             if let typing = store.operatorTyping {
                 HStack(spacing: 8) {
                     TypingIndicator()
@@ -87,7 +92,7 @@ public struct ChatView: View {
             if let err = store.connectionError {
                 ConnectionBanner(
                     text: err,
-                    canRetry: controller.retryableText != nil,
+                    canRetry: !controller.isReady || controller.retryableText != nil,
                     onRetry: { controller.retry() }
                 )
             }

@@ -16,6 +16,10 @@ public final class ChatController: ObservableObject {
     public let store = ChatStore()
     private let client: APIClient
 
+    /// После подтверждения отправки подсказки скрыты до следующего открытия.
+    @Published public private(set) var sentSinceOpening = false
+    private var screenRevision = 0
+
     /// Handshake выполнен — можно отправлять.
     @Published public private(set) var isReady = false
     /// Текст, который не удалось отправить: UI показывает «Повторить».
@@ -79,8 +83,8 @@ public final class ChatController: ObservableObject {
     private static let maxCatchUpPages = 5
     /// Стартовый хвост ленты: экран открывается с последними сообщениями, а не ждёт всю
     /// переписку. Остальное — страницами `olderPageLimit` при прокрутке вверх.
-    static let initialHistoryLimit = 3
-    static let olderPageLimit = 20
+    static let initialHistoryLimit = 30
+    static let olderPageLimit = 30
 
     public init(client: APIClient) {
         self.client = client
@@ -126,6 +130,8 @@ public final class ChatController: ObservableObject {
 
     /// Зарегистрировать устройство и подтянуть историю треда.
     public func start() {
+        let reopening = !screenVisible
+        if reopening { sentSinceOpening = false }
         screenVisible = true
         // Показ экрана — явное действие: даём догону ещё одну попытку.
         catchUpSuspended = false
@@ -139,32 +145,52 @@ public final class ChatController: ObservableObject {
         // upsert устройства), НО пока экран был закрыт, менеджер мог ответить. Раньше здесь
         // стоял молчаливый выход, и повторное открытие чата не перечитывало ленту вовсе.
         if isReady {
-            Task { [weak self] in await self?.catchUp(silent: true) }
+            if reopening {
+                // Пауза могла длиться месяцами. Один хвост вместо обхода всех страниц since.
+                let epoch = identityEpoch
+                let revision = screenRevision
+                startTask = Task { [weak self] in
+                    guard let self, !Task.isCancelled, self.screenRevision == revision,
+                          self.identityEpoch == epoch else { return }
+                    defer {
+                        if revision == self.screenRevision, epoch == self.identityEpoch { self.startTask = nil }
+                    }
+                    do {
+                        try await self.loadHistory(limit: Self.initialHistoryLimit, reopening: true)
+                        guard self.identityEpoch == epoch, revision == self.screenRevision else { return }
+                        if self.retryableText == nil { self.store.setError(nil) }
+                    } catch {
+                        guard self.identityEpoch == epoch, revision == self.screenRevision else { return }
+                        self.store.setError(Self.message(for: error))
+                    }
+                }
+            } else {
+                Task { [weak self] in await self?.catchUp(silent: true) }
+            }
             startPolling()
             return
         }
         let epoch = identityEpoch
+        let revision = screenRevision
         startTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, self.screenRevision == revision,
+                  self.identityEpoch == epoch else { return }
             do {
                 _ = try await self.client.openSession()
                 let replies = await self.client.quickReplies
-                guard self.identityEpoch == epoch else { return }
+                guard self.identityEpoch == epoch, revision == self.screenRevision else { return }
                 self.quickReplies = replies
-                // Identity сменилась: сброс уже запустил свою попытку, и `startTask` теперь
-                // её — состояние этой, устаревшей, никуда не применяется.
-                guard self.identityEpoch == epoch else { return }
                 self.store.setError(nil)
                 // История тянется ВСЕГДА: тред мобильного канала ключуется на устройстве, и
                 // регистрация про существование диалога ничего не сообщает. Пустая лента —
                 // штатный ответ, а не ошибка. Оттуда же приходит режим: кто отвечает
                 // пользователю (`ai` | `human`), знает только серверная строка диалога.
-                try? await self.loadHistory(limit: Self.initialHistoryLimit)
-                guard self.identityEpoch == epoch else { return }
+                try await self.loadHistory(limit: Self.initialHistoryLimit)
+                guard self.identityEpoch == epoch, revision == self.screenRevision else { return }
                 self.isReady = true
                 self.startPolling()
             } catch {
-                guard self.identityEpoch == epoch else { return }
+                guard self.identityEpoch == epoch, revision == self.screenRevision else { return }
                 self.isReady = false
                 self.store.setError(Self.message(for: error))
             }
@@ -255,6 +281,7 @@ public final class ChatController: ObservableObject {
     /// Условие — именно недоставленная строка, а не `retryableText`: повтор доступен и тапом по
     /// пузырю, где баннера с текстом ошибки нет.
     public func retry() {
+        if !isReady, retryableText == nil { start(); return }
         guard let failed = store.messages.last(where: { $0.failed && $0.role == "user" }) else { return }
         retry(messageId: failed.id)
     }
@@ -375,6 +402,10 @@ public final class ChatController: ObservableObject {
 
     public func stop() {
         screenVisible = false
+        screenRevision += 1
+        sentSinceOpening = false
+        store.retainTail(Self.initialHistoryLimit)
+        store.setLoadingOlder(false)
         stopPolling()
         streamTask?.cancel()
         streamTask = nil
@@ -416,6 +447,7 @@ public final class ChatController: ObservableObject {
         // Файлы прежнего человека не должны пережить смену: его лента стирается ниже.
         pendingUploads.removeAll()
         quickReplies.removeAll()
+        sentSinceOpening = false
         pendingTaps.removeAll()
         store.resetForIdentityChange()
         isReady = false
@@ -461,15 +493,15 @@ public final class ChatController: ObservableObject {
         guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
-                let interval = await MainActor.run {
-                    self.store.mode == .human || self.store.mode == .pendingEscalation
-                        ? Self.managerPollInterval
-                        : Self.idlePollInterval
-                }
-                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
-                if Task.isCancelled { return }
-                await self.catchUp(silent: true)
+                // Не удерживаем закрытый контроллер во время паузы. Иначе через 6–12 с
+                // он делает ещё один запрос истории даже после уничтожения экрана и хоста.
+                guard let mode = self?.store.mode else { return }
+                let interval = mode == .human || mode == .pendingEscalation
+                    ? Self.managerPollInterval : Self.idlePollInterval
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                } catch { return }
+                await self?.catchUp(silent: true)
             }
         }
     }
@@ -648,6 +680,7 @@ public final class ChatController: ObservableObject {
             else { return false }
             // Сообщение записано. Дальше обрыв уже не повод показывать «не отправлено» без
             // проверки: повтор не создаст второй строки, а ответ может приехать догоном.
+            sentSinceOpening = true
             pendingTaps[userMessageId] = nil
             store.confirmUserMessage(localId: userMessageId, serverId: acceptance.userMessageId)
             return false
@@ -669,6 +702,7 @@ public final class ChatController: ObservableObject {
             return false
 
         case .done:
+            sentSinceOpening = true
             store.finalizeAssistant(id: placeholderId)
             store.dropEmptyPlaceholder(id: placeholderId)
             store.setSending(false)
@@ -907,9 +941,10 @@ public final class ChatController: ObservableObject {
     /// Режим применяется ДАЖЕ при пустой ленте: «диалог у менеджера» — это состояние треда,
     /// а не свойство сообщений, и пропусти мы его, экран предлагал бы писать боту, который
     /// в этом режиме молчит.
-    private func loadHistory(limit: Int = 50) async throws {
+    private func loadHistory(limit: Int = 30, reopening: Bool = false) async throws {
         let epoch = identityEpoch
         let page = try await client.history(limit: limit)
+        try Task.checkCancellation()
         guard identityEpoch == epoch else { return }
         // Страница прочитана уже ПОСЛЕ регистрации, то есть новой строкой устройства: сброс
         // ленты перед слиянием безопасен, полную историю можно вливать сразу.
@@ -917,6 +952,7 @@ public final class ChatController: ObservableObject {
         guard identityEpoch == epoch else { return }
         store.setMode(page.mode)
         mergeServerPage(page)
+        if reopening, page.hasMore { store.retainTail(limit) }
         // Хвост без курсора: `hasMore` — «выше есть старее».
         store.setHasOlder(page.hasMore)
     }
@@ -928,6 +964,7 @@ public final class ChatController: ObservableObject {
         guard isReady, store.hasOlder, !store.loadingOlder,
               let before = store.oldestServerMessageId else { return }
         let epoch = identityEpoch
+        let revision = screenRevision
         let devices = seenDeviceChanges
         store.setLoadingOlder(true)
         Task { [weak self] in
@@ -936,7 +973,8 @@ public final class ChatController: ObservableObject {
                 let page = try await self.client.history(before: before, limit: Self.olderPageLimit)
                 // Сменился пользователь или строка устройства — страница от чужого треда.
                 let changes = await self.client.deviceChanges
-                guard self.identityEpoch == epoch, changes == devices else {
+                guard revision == self.screenRevision, self.identityEpoch == epoch else { return }
+                guard changes == devices else {
                     self.store.setLoadingOlder(false)
                     return
                 }
@@ -944,7 +982,7 @@ public final class ChatController: ObservableObject {
                 self.store.setHasOlder(page.hasMore)
                 self.store.setLoadingOlder(false)
             } catch {
-                guard self.identityEpoch == epoch else { return }
+                guard self.identityEpoch == epoch, revision == self.screenRevision else { return }
                 self.store.setLoadingOlder(false, failed: true)
             }
         }
