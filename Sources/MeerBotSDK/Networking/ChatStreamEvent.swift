@@ -10,7 +10,9 @@
 //                                 с пустой `delta` и `finish_reason` (так кончается повтор
 //                                 ответа) полезной нагрузки не несёт и пропускается
 //   data: [DONE]                → генерация AI завершена
-//   event: manager_message      → {messageId, role, text, authorName, createdAt}
+//   event: manager_message      → {messageId, role, text, authorName, createdAt, attachments?,
+//                                 buttons?}; `role: "system"` — рассылка бэкенда приложения
+//                                 (`POST /api/v1/mobile/outbound`), а не реплика оператора
 //   event: escalation           → {triggered, reason} — позвали человека (модель, просьба
 //                                 пользователя или обещание в ответе). Шлётся, если у
 //                                 приложения включена эскалация в инбокс или в Telegram;
@@ -35,6 +37,14 @@ public struct ManagerMessage: Equatable, Sendable {
     /// Вложения ответа менеджера. Раздаются по `messageId` (см. `Attachment`). Пусто —
     /// вложений нет либо сервер старый (поля не шлёт).
     public var attachments: [Attachment] = []
+    /// `assistant` — реплика оператора; `system` — рассылка бэкенда приложения. Сервер до
+    /// рассылок поле слал всегда `assistant`, поэтому отсутствие читается так же.
+    public var role: String = "assistant"
+    /// Кнопки-ссылки (только у рассылки).
+    public var buttons: [MessageButton] = []
+
+    /// Рассылка бэкенда приложения — рисуется служебным сообщением, а не репликой оператора.
+    public var isBroadcast: Bool { role == "system" }
 }
 
 public enum ChatStreamEvent: Equatable, Sendable {
@@ -97,12 +107,15 @@ extension ChatStreamEvent {
         case "manager_message":
             guard let text = json?["text"] as? String else { return nil }
             let attachments = (json?["attachments"] as? [[String: Any]]).map(Attachment.parse) ?? []
+            let buttons = (json?["buttons"] as? [[String: Any]]).map(MessageButton.parse) ?? []
             return .managerMessage(
                 ManagerMessage(
                     messageId: (json?["messageId"] as? Int) ?? 0,
                     text: text,
                     authorName: json?["authorName"] as? String,
-                    attachments: attachments
+                    attachments: attachments,
+                    role: (json?["role"] as? String) == "system" ? "system" : "assistant",
+                    buttons: buttons
                 )
             )
 

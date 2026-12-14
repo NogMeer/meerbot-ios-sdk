@@ -4,6 +4,7 @@ import SwiftUI
 
 struct MessageBubbleView: View {
     @Environment(\.meerBotChatColors) var colors
+    @Environment(\.openURL) private var openURL
     let message: ChatMessage
     /// Повторить отправку ЭТОГО сообщения. `nil` — повтор недоступен (не наша строка).
     ///
@@ -33,7 +34,9 @@ struct MessageBubbleView: View {
                         .foregroundColor(colors.secondaryForeground)
                 }
                 if showsTextBubble {
-                    textBubble
+                    // С кнопками пузырь занимает всю доступную ширину: кнопки под ним — той же
+                    // ширины, а не «по тексту» каждая.
+                    sizedTextBubble
                 }
                 ForEach(message.attachments) { attachment in
                     AttachmentContentView(
@@ -43,6 +46,27 @@ struct MessageBubbleView: View {
                         load: loadMedia
                     )
                     .opacity(message.failed ? 0.6 : 1)
+                }
+                if !message.buttons.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(message.buttons) { button in
+                            Button {
+                                open(button.url)
+                            } label: {
+                                Text(button.text)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.center)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .padding(.horizontal, 12)
+                                    .foregroundColor(.accentColor)
+                                    .background(bubbleShape.fill(colors.secondaryBackground))
+                                    .contentShape(bubbleShape)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityHint(button.url.absoluteString)
+                        }
+                    }
                 }
                 if message.failed {
                     if let onRetry {
@@ -101,6 +125,29 @@ struct MessageBubbleView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .fixedSize(horizontal: false, vertical: true)
                 .opacity(message.failed ? 0.6 : 1)
+    }
+
+    @ViewBuilder
+    private var sizedTextBubble: some View {
+        if message.buttons.isEmpty {
+            textBubble
+        } else {
+            textBubble
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(bubbleShape.fill(bubbleBackground))
+        }
+    }
+
+    private var bubbleShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+    }
+
+    /// Хост первым решает, что делать со ссылкой (`MeerBot.onLinkTap`); не взял — система:
+    /// `https` в браузере, схема приложения — через iOS.
+    @MainActor
+    private func open(_ url: URL) {
+        if MeerBot.shared.onLinkTap?(url) == true { return }
+        openURL(url)
     }
 
     private var bubbleBackground: Color {

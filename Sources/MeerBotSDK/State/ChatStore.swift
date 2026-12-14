@@ -90,6 +90,45 @@ public struct Attachment: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Кнопка-ссылка под сообщением (рассылка бэкенда приложения, `POST /api/v1/mobile/outbound`).
+///
+/// Ссылка — `https://…` или deep link схемы, разрешённой владельцем в кабинете; сервер
+/// проверил её до записи. По тапу SDK сперва спрашивает хост (`MeerBot.onLinkTap`), и только
+/// если тот не взял ссылку себе — открывает её системой.
+public struct MessageButton: Identifiable, Equatable, Sendable {
+    /// Позиция в сообщении: у двух кнопок с одним текстом id не совпадёт.
+    public let id: Int
+    public let text: String
+    public let url: URL
+
+    public init(id: Int, text: String, url: URL) {
+        self.id = id
+        self.text = text
+        self.url = url
+    }
+
+    /// Сколько кнопок рисует SDK — столько же принимает сервер.
+    static let maxCount = 3
+
+    /// Разбор `buttons` из истории и `manager_message`. Запись без текста или с нераспознаваемой
+    /// ссылкой пропускается: кнопка, которая ничего не открывает, хуже её отсутствия.
+    static func parse(_ raw: [[String: Any]]) -> [MessageButton] {
+        var out: [MessageButton] = []
+        for item in raw {
+            guard
+                let text = item["text"] as? String,
+                !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                let rawUrl = item["url"] as? String,
+                let url = URL(string: rawUrl),
+                let scheme = url.scheme, !scheme.isEmpty
+            else { continue }
+            out.append(MessageButton(id: out.count, text: text, url: url))
+            if out.count == maxCount { break }
+        }
+        return out
+    }
+}
+
 /// Файл, выбранный пользователем и готовый к загрузке (`POST /mobile/upload`). Без UIKit —
 /// чтобы `ChatController` компилировался на macOS-хосте CI; сам выбор файла живёт в
 /// `AttachmentPicker` под `#if canImport(UIKit)`.
@@ -115,7 +154,8 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     /// пока живёт только на устройстве.
     public var serverId: Int?
     public let role: String          // "user" | "assistant" | "system"
-    public let author: String?       // "ai" | "manager" | nil для system
+    /// "ai" | "manager" | "system" (рассылка бэкенда приложения) | nil.
+    public let author: String?
     public let authorName: String?
     public var content: String
     public var streaming: Bool
@@ -125,6 +165,11 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     /// Вложения сообщения. У исходящего — сперва локальные превью (mediaId пуст), затем
     /// серверные (их проставляет слияние истории). У входящего/менеджерского — серверные.
     public var attachments: [Attachment]
+    /// Кнопки-ссылки под пузырём (до 3). Сегодня их несёт только рассылка (`role == "system"`).
+    public var buttons: [MessageButton]
+
+    /// Сообщение — рассылка бэкенда приложения, а не реплика бота или оператора.
+    public var isBroadcast: Bool { role == "system" && author == "system" }
 
     public init(
         id: String = UUID().uuidString,
@@ -136,7 +181,8 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         streaming: Bool = false,
         failed: Bool = false,
         timestamp: Date = Date(),
-        attachments: [Attachment] = []
+        attachments: [Attachment] = [],
+        buttons: [MessageButton] = []
     ) {
         self.id = id
         self.serverId = serverId
@@ -148,6 +194,7 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         self.failed = failed
         self.timestamp = timestamp
         self.attachments = attachments
+        self.buttons = buttons
     }
 }
 
@@ -310,6 +357,29 @@ public final class ChatStore: ObservableObject {
                 authorName: authorName,
                 content: content,
                 attachments: attachments
+            )
+        )
+    }
+
+    /// Рассылка бэкенда приложения, пришедшая в открытый поток (`manager_message` с
+    /// `role: "system"`). `serverId` — по той же причине, что у ответа оператора: догон истории
+    /// узнаёт строку и не кладёт её дублем.
+    public func appendBroadcastMessage(
+        content: String,
+        serverId: Int? = nil,
+        attachments: [Attachment] = [],
+        buttons: [MessageButton] = []
+    ) {
+        // Повторное событие (переподключение потока) или строка, уже пришедшая догоном.
+        if let serverId, messages.contains(where: { $0.serverId == serverId }) { return }
+        _ = appendLocal(
+            ChatMessage(
+                serverId: serverId,
+                role: "system",
+                author: "system",
+                content: content,
+                attachments: attachments,
+                buttons: buttons
             )
         )
     }

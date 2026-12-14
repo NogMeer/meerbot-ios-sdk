@@ -117,6 +117,50 @@ final class SSEParserTests: XCTestCase {
         )
     }
 
+    /// Рассылка бэкенда приложения: `role: "system"` и кнопки-ссылки (https и своя схема).
+    func testРассылкаСКнопками() throws {
+        let sse = SSEEvent(
+            name: "manager_message",
+            data: "{\"messageId\":90,\"role\":\"system\",\"text\":\"Подписка продлена\",\"authorName\":null,"
+                + "\"buttons\":[{\"text\":\"Открыть\",\"url\":\"myapp://subscription\"},"
+                + "{\"text\":\"Сайт\",\"url\":\"https://example.com/plan\"}]}"
+        )
+        guard case let .managerMessage(message)? = ChatStreamEvent.from(sse) else {
+            return XCTFail("ожидался manager_message")
+        }
+        XCTAssertTrue(message.isBroadcast)
+        XCTAssertEqual(message.role, "system")
+        XCTAssertNil(message.authorName)
+        XCTAssertEqual(message.buttons.map(\.text), ["Открыть", "Сайт"])
+        XCTAssertEqual(message.buttons.map(\.url.absoluteString), ["myapp://subscription", "https://example.com/plan"])
+        XCTAssertEqual(message.buttons.map(\.id), [0, 1])
+    }
+
+    /// Без поля `role` (старый сервер) — реплика оператора, кнопок нет.
+    func testОтветМенеджераБезRoleНеРассылка() throws {
+        let sse = SSEEvent(name: "manager_message", data: "{\"messageId\":1,\"text\":\"да\"}")
+        guard case let .managerMessage(message)? = ChatStreamEvent.from(sse) else {
+            return XCTFail("ожидался manager_message")
+        }
+        XCTAssertFalse(message.isBroadcast)
+        XCTAssertTrue(message.buttons.isEmpty)
+    }
+
+    /// Кнопка без текста или без схемы в ссылке пропускается; больше трёх — обрезается.
+    func testНевалидныеКнопкиПропускаютсяИЛишниеОбрезаются() {
+        let buttons = MessageButton.parse([
+            ["text": "", "url": "https://a.example"],
+            ["text": "Без схемы", "url": "example.com"],
+            ["text": "Без ссылки"],
+            ["text": "1", "url": "https://a.example/1"],
+            ["text": "2", "url": "https://a.example/2"],
+            ["text": "3", "url": "myapp://3"],
+            ["text": "4", "url": "https://a.example/4"],
+        ])
+        XCTAssertEqual(buttons.map(\.text), ["1", "2", "3"])
+        XCTAssertEqual(buttons.map(\.id), [0, 1, 2])
+    }
+
     func testОшибкаСервера() {
         let sse = SSEEvent(name: "error", data: "{\"code\":\"ai_unavailable\",\"message\":\"AI down\"}")
         XCTAssertEqual(ChatStreamEvent.from(sse), .serverError(code: "ai_unavailable", message: "AI down"))

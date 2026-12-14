@@ -36,10 +36,16 @@ struct AttachmentContentView: View {
         attachment.kind == "image" && !attachment.mediaId.isEmpty && messageId != nil
     }
 
+    private var canPlayRemoteVideo: Bool {
+        attachment.kind == "video" && !attachment.mediaId.isEmpty && messageId != nil
+    }
+
     var body: some View {
         #if canImport(UIKit)
         if canRenderRemoteImage, let messageId {
             AttachmentImageView(messageId: messageId, attachment: attachment, tint: tint, load: load)
+        } else if canPlayRemoteVideo, let messageId {
+            AttachmentVideoView(messageId: messageId, attachment: attachment, tint: tint, load: load)
         } else {
             AttachmentChip(attachment: attachment, tint: tint)
         }
@@ -149,6 +155,104 @@ struct AttachmentImageView: View {
             }
         } catch {
             failed = true
+        }
+    }
+}
+
+import AVKit
+
+/// Видео-вложение: плашка с кнопкой воспроизведения, по тапу — системный плеер на весь экран.
+///
+/// Раздача вложений требует `Authorization: Bearer <JWT>`, а AVPlayer заголовки к запросу
+/// добавлять не умеет (публичного API нет). Поэтому файл сперва скачивается тем же
+/// авторизованным загрузчиком, что и картинки, во временный файл — и играется локально.
+/// Временный файл переиспользуется до перезапуска приложения (ключ — messageId/mediaId).
+struct AttachmentVideoView: View {
+    let messageId: Int
+    let attachment: Attachment
+    let tint: Color
+    let load: MediaLoader
+
+    @State private var player: AVPlayer?
+    @State private var loading = false
+    @State private var failed = false
+
+    var body: some View {
+        Button(action: play) {
+            ZStack(alignment: .trailing) {
+                AttachmentChip(attachment: attachment, tint: tint)
+                Group {
+                    if loading {
+                        ProgressView()
+                    } else {
+                        Image(systemName: failed ? "exclamationmark.triangle" : "play.circle.fill")
+                            .font(.system(size: 24))
+                            .foregroundColor(failed ? .red : tint)
+                    }
+                }
+                .padding(.trailing, 12)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(loading)
+        .accessibilityLabel(failed ? "Видео не загрузилось. Повторить" : "Воспроизвести видео")
+        .fullScreenCover(isPresented: Binding(
+            get: { player != nil },
+            set: { if !$0 { player?.pause(); player = nil } }
+        )) {
+            if let player {
+                VideoPlayer(player: player)
+                    .ignoresSafeArea()
+                    .onAppear { player.play() }
+                    .overlay(alignment: .topTrailing) {
+                        Button {
+                            player.pause()
+                            self.player = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 28))
+                                .foregroundStyle(.white, .black.opacity(0.5))
+                                .padding(16)
+                        }
+                        .accessibilityLabel("Закрыть видео")
+                    }
+            }
+        }
+    }
+
+    private var localURL: URL {
+        let ext = attachment.mime.lowercased().contains("quicktime") ? "mov" : "mp4"
+        let safeMedia = attachment.mediaId.replacingOccurrences(
+            of: "[^A-Za-z0-9-]", with: "_", options: .regularExpression
+        )
+        return FileManager.default.temporaryDirectory
+            .appendingPathComponent("meerbot-video-\(messageId)-\(safeMedia).\(ext)")
+    }
+
+    private func play() {
+        let url = localURL
+        if FileManager.default.fileExists(atPath: url.path) {
+            failed = false
+            player = AVPlayer(url: url)
+            return
+        }
+        loading = true
+        failed = false
+        Task {
+            do {
+                let data = try await load(messageId, attachment.mediaId)
+                try data.write(to: url, options: .atomic)
+                await MainActor.run {
+                    loading = false
+                    player = AVPlayer(url: url)
+                }
+            } catch {
+                // Не молча: плашка показывает ошибку и повтор по тапу.
+                await MainActor.run {
+                    loading = false
+                    failed = true
+                }
+            }
         }
     }
 }

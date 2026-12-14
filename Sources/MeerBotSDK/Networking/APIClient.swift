@@ -208,6 +208,9 @@ public struct HistoryMessage: Equatable {
     /// Вложения сообщения (`WidgetAttachmentDTO` бэкенда, без `r2Key`). Пусто у старого
     /// сервера или сообщений без файлов. Раздача — по паре `id` (messageId) + `mediaId`.
     public let attachments: [Attachment]
+    /// Кнопки-ссылки (рассылка бэкенда приложения, `authorKind == "system"`). Пусто у
+    /// остальных сообщений и у старого сервера.
+    public let buttons: [MessageButton]
 
     public init(
         id: Int,
@@ -217,7 +220,8 @@ public struct HistoryMessage: Equatable {
         authorKind: String? = nil,
         authorName: String? = nil,
         clientMessageId: String? = nil,
-        attachments: [Attachment] = []
+        attachments: [Attachment] = [],
+        buttons: [MessageButton] = []
     ) {
         self.id = id
         self.role = role
@@ -227,6 +231,7 @@ public struct HistoryMessage: Equatable {
         self.authorName = authorName
         self.clientMessageId = clientMessageId
         self.attachments = attachments
+        self.buttons = buttons
     }
 }
 
@@ -796,7 +801,8 @@ public actor APIClient {
                 authorKind: item["authorKind"] as? String,
                 authorName: item["authorName"] as? String,
                 clientMessageId: item["clientMessageId"] as? String,
-                attachments: (item["attachments"] as? [[String: Any]]).map(Attachment.parse) ?? []
+                attachments: (item["attachments"] as? [[String: Any]]).map(Attachment.parse) ?? [],
+                buttons: (item["buttons"] as? [[String: Any]]).map(MessageButton.parse) ?? []
             )
         }
         // Страница старых (`before`) курсор догона не двигает: он — самое новое сообщение.

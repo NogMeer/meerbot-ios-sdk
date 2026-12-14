@@ -630,6 +630,17 @@ public final class ChatController: ObservableObject {
             return true
 
         case let .managerMessage(message):
+            if message.isBroadcast {
+                // Рассылка — не реплика оператора: индикатор «печатает» не трогаем, автора
+                // «оператор» не ставим.
+                store.appendBroadcastMessage(
+                    content: message.text,
+                    serverId: message.messageId > 0 ? message.messageId : nil,
+                    attachments: message.attachments,
+                    buttons: message.buttons
+                )
+                return false
+            }
             store.appendOperatorMessage(
                 content: message.text,
                 authorName: message.authorName,
@@ -924,15 +935,20 @@ public final class ChatController: ObservableObject {
     private static func map(_ items: [HistoryMessage]) -> [ChatMessage] {
         items.map { item in
             let isManager = item.authorKind == "manager"
+            // Рассылка бэкенда приложения: `role: "system"` + `authorKind: "system"`.
+            let isBroadcast = item.role == "system" && item.authorKind == "system"
             return ChatMessage(
                 id: "srv-\(item.id)",
                 serverId: item.id,
                 role: item.role,
-                author: item.role == "assistant" ? (isManager ? "manager" : "ai") : nil,
+                author: item.role == "assistant"
+                    ? (isManager ? "manager" : "ai")
+                    : (isBroadcast ? "system" : nil),
                 authorName: isManager ? item.authorName : nil,
                 content: item.content,
                 timestamp: item.createdAt ?? Date(),
-                attachments: item.attachments
+                attachments: item.attachments,
+                buttons: item.buttons
             )
         }
     }

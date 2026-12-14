@@ -206,6 +206,62 @@ final class AttachmentsTests: XCTestCase {
         XCTAssertTrue(page.messages.last?.attachments.isEmpty ?? false)
     }
 
+    /// Рассылка в истории: `role: "system"`, `authorKind: "system"`, кнопки и вложение-видео.
+    func testИсторияРазбираетКнопкиРассылки() async throws {
+        stubRegister()
+        StubURLProtocol.enqueue(
+            path: messagesPath,
+            .json([
+                "messages": [
+                    [
+                        "id": 20,
+                        "role": "system",
+                        "authorKind": "system",
+                        "content": "Новая функция",
+                        "attachments": [
+                            ["mediaId": "v-1", "kind": "video", "mime": "video/mp4", "size": 2048]
+                        ],
+                        "buttons": [
+                            ["text": "Попробовать", "url": "myapp://feature"],
+                            ["text": "", "url": "https://example.com"],
+                        ],
+                    ],
+                    ["id": 21, "role": "assistant", "content": "обычный ответ"],
+                ],
+                "hasMore": false,
+                "mode": "ai",
+            ])
+        )
+
+        let page = try await makeClient().history()
+
+        let broadcast = try XCTUnwrap(page.messages.first)
+        XCTAssertEqual(broadcast.role, "system")
+        XCTAssertEqual(broadcast.authorKind, "system")
+        XCTAssertEqual(broadcast.buttons.map(\.text), ["Попробовать"], "кнопка без текста пропущена")
+        XCTAssertEqual(broadcast.buttons.first?.url.absoluteString, "myapp://feature")
+        XCTAssertEqual(broadcast.attachments.first?.kind, "video")
+        XCTAssertTrue(page.messages.last?.buttons.isEmpty ?? false)
+    }
+
+    /// Рассылка, пришедшая в поток, ложится в ленту служебным сообщением с кнопками.
+    @MainActor
+    func testРассылкаВЛентеСКнопками() throws {
+        let store = ChatStore()
+        let button = MessageButton(id: 0, text: "Открыть", url: try XCTUnwrap(URL(string: "myapp://x")))
+        store.appendBroadcastMessage(content: "Привет", serverId: 77, buttons: [button])
+        // Повтор события с тем же id (переподключение потока) — без дубля.
+        store.appendBroadcastMessage(content: "Привет", serverId: 77, buttons: [button])
+
+        XCTAssertEqual(store.messages.count, 1)
+        let message = try XCTUnwrap(store.messages.last)
+        XCTAssertTrue(message.isBroadcast)
+        XCTAssertEqual(message.role, "system")
+        XCTAssertEqual(message.author, "system")
+        XCTAssertEqual(message.serverId, 77)
+        XCTAssertEqual(message.buttons, [button])
+    }
+
     /// Запись вложения без `mediaId` пропускается: без него картинку не раздать.
     func testВложениеБезMediaIdПропускается() async throws {
         stubRegister()

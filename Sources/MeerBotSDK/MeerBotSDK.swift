@@ -13,7 +13,7 @@ import Foundation
 import SwiftUI
 
 public enum MeerBotPlatform {
-    public static let version = "0.6.0"
+    public static let version = "0.7.0"
     public static let apiBaseUrl = "https://meerbot.ru"
 }
 
@@ -47,6 +47,14 @@ public final class MeerBot {
     /// чтобы приложению было откуда его взять и отдать своему бэкенду; в MeerBot он не
     /// уходит. См. `deviceToken` в шапке `APIClient`.
     public private(set) var pushToken: String?
+
+    /// Тап по кнопке-ссылке в сообщении чата (рассылка вашего бэкенда, с `0.7.0`).
+    ///
+    /// Верните `true`, если обработали ссылку сами (deep link внутри приложения, свой экран
+    /// оплаты), — SDK больше ничего не делает. `false` или колбэк не задан — SDK открывает
+    /// ссылку системой: `https` — в браузере, схему вашего приложения — через iOS (как
+    /// `UIApplication.open`). Колбэк вызывается на главном потоке.
+    public var onLinkTap: ((URL) -> Bool)?
 
     private convenience init() {
         self.init(defaults: .standard)
