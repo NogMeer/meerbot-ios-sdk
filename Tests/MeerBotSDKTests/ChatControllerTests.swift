@@ -81,6 +81,87 @@ final class ChatControllerTests: XCTestCase {
         XCTFail("не дождались: \(description)")
     }
 
+    func testQuoteIsAvailableForEitherSideOnlyAfterDelivery() {
+        let mine = ChatMessage(serverId: 3, role: "user", content: "Файл")
+        let reply = ChatMessage(serverId: 5, role: "assistant", author: "manager", content: "Получен")
+        XCTAssertEqual(mine.quote, MessageQuote(id: 3, authorKind: "user", text: "Файл"))
+        XCTAssertEqual(reply.quote, MessageQuote(id: 5, authorKind: "manager", text: "Получен"))
+        XCTAssertNil(ChatMessage(role: "user", content: "Локальное").quote)
+        XCTAssertNil(ChatMessage(serverId: 1, role: "assistant", content: "…", streaming: true).quote)
+        XCTAssertNil(ChatMessage(serverId: 2, role: "user", content: "Сбой", failed: true).quote)
+    }
+
+    func testReactionHistoryQueriesOnlyRequestedIdsEvenWithoutNewRows() async throws {
+        let client = makeClient()
+        stubRegister()
+        StubURLProtocol.enqueue(path: messagesPath, .json([
+            "messages": [], "hasMore": false, "mode": "ai",
+            "reactions": [
+                ["messageId": 8, "reaction": NSNull(), "managerReaction": "👍"],
+                ["messageId": 9, "managerReaction": "🙏"],
+                ["messageId": 11, "reaction": "❤️"],
+            ] as [[String: Any]],
+        ]))
+        let page = try await client.history(since: 10, reactionIds: [8, 9, 8, -1, Int.max])
+        let request = try XCTUnwrap(StubURLProtocol.requests(path: messagesPath).first)
+        let query = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems
+        XCTAssertEqual(query?.first { $0.name == "reactionIds" }?.value, "8,9")
+        XCTAssertEqual(query?.first { $0.name == "since" }?.value, "10")
+        XCTAssertTrue(page.messages.isEmpty)
+        XCTAssertEqual(page.reactions.map(\.messageId), [8, 9])
+        XCTAssertTrue(page.reactions[0].hasReaction)
+        XCTAssertNil(page.reactions[0].reaction)
+        XCTAssertFalse(page.reactions[1].hasReaction)
+        XCTAssertEqual(page.reactions.map(\.managerReaction), ["👍", "🙏"])
+    }
+
+    func testRotatingReactionWindowCoversOldRowsAsNewerOnesArrive() {
+        let store = ChatStore()
+        store.replaceAll((1...90).map { ChatMessage(serverId: $0, role: "user", content: "m\($0)") })
+        var requested = Set<Int>()
+        for last in 90...92 {
+            if last > 90 {
+                _ = store.mergeServerMessages([ChatMessage(serverId: last, role: "assistant", content: "Ответ")])
+            }
+            let ids = store.nextReactionIds()
+            XCTAssertEqual(ids.first, last)
+            XCTAssertLessThanOrEqual(ids.count, 50)
+            XCTAssertEqual(Set(ids).count, ids.count)
+            requested.formUnion(ids)
+        }
+        XCTAssertEqual(requested, Set(1...92))
+    }
+
+    func testReactionRaceDoesNotRevertNewerFieldOrEraseTheOtherSide() throws {
+        let store = ChatStore()
+        store.replaceAll([ChatMessage(serverId: 8, role: "user", content: "Вопрос", reaction: "😮")])
+        let oldRead = store.nextReactionSequence()
+        store.applyReaction(messageId: 8, emoji: "❤️")
+        let stale = try XCTUnwrap(MessageReactions.parse(["messageId": 8, "reaction": "🙏", "managerReaction": "👍"]))
+        store.applyReactions(stale, sequence: oldRead)
+        XCTAssertEqual(store.messages.first?.reaction, "❤️")
+        XCTAssertEqual(store.messages.first?.managerReaction, "👍")
+        let event = SSEEvent(name: "reaction", data: #"{"messageId":8,"managerReaction":null}"#)
+        let removed = try XCTUnwrap(ChatStreamEvent.reaction(from: event))
+        store.applyReactions(removed, sequence: store.nextReactionSequence())
+        store.applyReactions(stale, sequence: oldRead)
+        XCTAssertNil(store.messages.first?.managerReaction)
+        XCTAssertEqual(store.messages.first?.reaction, "❤️")
+        XCTAssertNil(ChatStreamEvent.reaction(from: SSEEvent(name: "reaction", data: #"{"messageId":true,"reaction":"👍"}"#)))
+        XCTAssertNil(MessageReactions.parse(["messageId": 8, "reaction": "unknown"]))
+    }
+
+    func testManagerStreamDeliversQuoteAndBothReactions() throws {
+        let event = SSEEvent(name: "manager_message", data:
+            #"{"messageId":9,"text":"Ответ","replyTo":{"id":8,"authorKind":"user","text":"Вопрос"},"reaction":"🙏","managerReaction":"👍"}"#)
+        guard case let .managerMessage(message) = ChatStreamEvent.from(event) else {
+            return XCTFail("Нет ответа оператора")
+        }
+        XCTAssertEqual(message.replyTo, MessageQuote(id: 8, authorKind: "user", text: "Вопрос"))
+        XCTAssertEqual(message.reaction, "🙏")
+        XCTAssertEqual(message.managerReaction, "👍")
+    }
+
     // MARK: Старт
 
     func testСтартРегистрируетУстройствоИПодтягиваетТред() async throws {
