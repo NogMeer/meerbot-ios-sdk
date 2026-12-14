@@ -514,7 +514,7 @@ public final class ChatStore: ObservableObject {
         var recognized = Set<Int>()
         for (index, item) in items.enumerated().reversed() {
             if let sid = item.serverId, let existing = messages.firstIndex(where: { $0.serverId == sid }) {
-                mergeInteractions(item, at: existing)
+                mergeServerDetails(item, at: existing)
                 recognized.insert(index)
                 continue
             }
@@ -526,10 +526,7 @@ public final class ChatStore: ObservableObject {
                         && $0.id.caseInsensitiveCompare(itemClientId) == .orderedSame
                 }) {
                     messages[localIdx].serverId = item.serverId
-                    mergeInteractions(item, at: localIdx)
-                    // Серверные вложения замещают локальные превью (mediaId пуст): только теперь
-                    // у своего же файла есть mediaId, по которому его картинку можно раздать.
-                    if !item.attachments.isEmpty { messages[localIdx].attachments = item.attachments }
+                    mergeServerDetails(item, at: localIdx)
                     echoFloors[messages[localIdx].id] = nil
                     idConfirmed.insert(messages[localIdx].id)
                     recognized.insert(index)
@@ -555,9 +552,8 @@ public final class ChatStore: ObservableObject {
                     && canBeEcho(item, of: $0)
             }) {
                 messages[localIdx].serverId = item.serverId
-                mergeInteractions(item, at: localIdx)
+                mergeServerDetails(item, at: localIdx)
                 messages[localIdx].failed = false
-                if !item.attachments.isEmpty { messages[localIdx].attachments = item.attachments }
                 echoFloors[messages[localIdx].id] = nil
                 recognized.insert(index)
             }
@@ -701,8 +697,12 @@ public final class ChatStore: ObservableObject {
         reactionReads[id] = reads
     }
 
-    private func mergeInteractions(_ item: ChatMessage, at index: Int) {
+    private func mergeServerDetails(_ item: ChatMessage, at index: Int) {
         guard let id = item.serverId else { return }
+        // meta может подтвердить id до прихода серверных mediaId. Пустой ответ не стирает превью.
+        if !item.attachments.isEmpty, messages[index].attachments != item.attachments {
+            messages[index].attachments = item.attachments
+        }
         if let quote = item.replyTo, messages[index].replyTo != quote { messages[index].replyTo = quote }
         // Строка без ревизии не может заменить более свежие PUT, SSE или историю.
         if let emoji = item.reaction, (reactionReads[id]?.user ?? 0) == 0 {
