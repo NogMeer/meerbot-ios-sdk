@@ -139,6 +139,25 @@ public struct OutgoingAttachment: Sendable, Equatable {
     }
 }
 
+public struct MessageQuote: Equatable, Sendable {
+    public let id: Int
+    public let authorKind: String
+    public let text: String
+
+    public init(id: Int, authorKind: String, text: String) {
+        self.id = id
+        self.authorKind = authorKind
+        self.text = text
+    }
+
+    static func parse(_ raw: [String: Any]?) -> MessageQuote? {
+        guard let raw, let id = raw["id"] as? Int, id > 0,
+              let author = raw["authorKind"] as? String, ["user", "ai", "manager", "system"].contains(author),
+              let text = raw["text"] as? String else { return nil }
+        return MessageQuote(id: id, authorKind: author, text: text)
+    }
+}
+
 public struct ChatMessage: Identifiable, Equatable, Sendable {
     public let id: String
     /// id строки на сервере — ключ слияния при догоне ленты.
@@ -162,6 +181,18 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     /// Кнопки-ссылки под пузырём (до 6). Сегодня их несёт только рассылка (`role == "system"`).
     public var buttons: [MessageButton]
     public var actions: [MessageAction]
+    public var replyTo: MessageQuote?
+    public var reaction: String?
+    public static let reactions = ["👍", "👎", "❤️", "😂", "😮", "🙏"]
+
+    public var quote: MessageQuote? {
+        guard let serverId, serverId > 0, !streaming, !failed,
+              role == "user" || role == "assistant" || isBroadcast else { return nil }
+        let kind = role == "assistant" ? (author ?? "ai") : role
+        // Сервер строит цитату из первых 200 кодовых точек с одиночными пробелами.
+        let normalized = content.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return MessageQuote(id: serverId, authorKind: kind, text: String(normalized.unicodeScalars.prefix(200)))
+    }
 
     /// Сообщение — рассылка бэкенда приложения, а не реплика бота или оператора.
     public var isBroadcast: Bool { role == "system" && author == "system" }
@@ -178,7 +209,9 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         timestamp: Date = Date(),
         attachments: [Attachment] = [],
         buttons: [MessageButton] = [],
-        actions: [MessageAction]? = nil
+        actions: [MessageAction]? = nil,
+        replyTo: MessageQuote? = nil,
+        reaction: String? = nil
     ) {
         self.id = id
         self.serverId = serverId
@@ -192,6 +225,8 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         self.attachments = attachments
         self.buttons = buttons
         self.actions = actions ?? MessageAction.legacy(buttons)
+        self.replyTo = replyTo
+        self.reaction = reaction
     }
 }
 
@@ -298,8 +333,8 @@ public final class ChatStore: ObservableObject {
     public func setGreeting(_ text: String?) { greeting = text }
 
     @discardableResult
-    public func appendUserMessage(_ content: String, attachments: [Attachment] = []) -> ChatMessage {
-        appendLocal(ChatMessage(role: "user", content: content, attachments: attachments))
+    public func appendUserMessage(_ content: String, attachments: [Attachment] = [], replyTo: MessageQuote? = nil) -> ChatMessage {
+        appendLocal(ChatMessage(role: "user", content: content, attachments: attachments, replyTo: replyTo))
     }
 
     @discardableResult
@@ -366,7 +401,9 @@ public final class ChatStore: ObservableObject {
         serverId: Int? = nil,
         attachments: [Attachment] = [],
         buttons: [MessageButton] = [],
-        actions: [MessageAction]? = nil
+        actions: [MessageAction]? = nil,
+        replyTo: MessageQuote? = nil,
+        reaction: String? = nil
     ) {
         // Повторное событие (переподключение потока) или строка, уже пришедшая догоном.
         if let serverId, messages.contains(where: { $0.serverId == serverId }) { return }
@@ -408,6 +445,7 @@ public final class ChatStore: ObservableObject {
     /// метод не зовёт: история вливается через `mergeServerMessages`, иначе ответ истории,
     /// пришедший после отправки, убирал бы отправленное сообщение с экрана.
     public func replaceAll(_ items: [ChatMessage]) {
+        editedReactions.removeAll()
         messages = items
         echoFloors.removeAll()
         idConfirmed.removeAll()
@@ -452,7 +490,8 @@ public final class ChatStore: ObservableObject {
     func mergeServerMessages(_ items: [ChatMessage], clientIds: [Int: String]) -> Int {
         var recognized = Set<Int>()
         for (index, item) in items.enumerated().reversed() {
-            if let sid = item.serverId, messages.contains(where: { $0.serverId == sid }) {
+            if let sid = item.serverId, let existing = messages.firstIndex(where: { $0.serverId == sid }) {
+                mergeInteractions(item, at: existing)
                 recognized.insert(index)
                 continue
             }
@@ -464,6 +503,7 @@ public final class ChatStore: ObservableObject {
                         && $0.id.caseInsensitiveCompare(itemClientId) == .orderedSame
                 }) {
                     messages[localIdx].serverId = item.serverId
+                    mergeInteractions(item, at: localIdx)
                     // Серверные вложения замещают локальные превью (mediaId пуст): только теперь
                     // у своего же файла есть mediaId, по которому его картинку можно раздать.
                     if !item.attachments.isEmpty { messages[localIdx].attachments = item.attachments }
@@ -492,6 +532,7 @@ public final class ChatStore: ObservableObject {
                     && canBeEcho(item, of: $0)
             }) {
                 messages[localIdx].serverId = item.serverId
+                mergeInteractions(item, at: localIdx)
                 messages[localIdx].failed = false
                 if !item.attachments.isEmpty { messages[localIdx].attachments = item.attachments }
                 echoFloors[messages[localIdx].id] = nil
@@ -574,9 +615,28 @@ public final class ChatStore: ObservableObject {
         guard confirmed.count > count else { return }
         let removed = Set(confirmed.dropLast(count).map(\.id))
         messages.removeAll { removed.contains($0.id) }
+        editedReactions.formIntersection(messages.compactMap(\.serverId))
         idConfirmed.subtract(removed)
         for id in removed { echoFloors[id] = nil }
         hasOlder = true
+    }
+
+    // Страница истории могла уйти до PUT и прийти после. Включая снятие реакции,
+    // сохраняем подтверждённый выбор до выгрузки строки из ленты.
+    private var editedReactions = Set<Int>()
+
+    func applyReaction(messageId: Int, emoji: String?) {
+        guard let index = messages.firstIndex(where: { $0.serverId == messageId }) else { return }
+        editedReactions.insert(messageId)
+        messages[index].reaction = emoji
+    }
+
+    private func mergeInteractions(_ item: ChatMessage, at index: Int) {
+        guard let id = item.serverId else { return }
+        if messages[index].replyTo != item.replyTo { messages[index].replyTo = item.replyTo }
+        if !editedReactions.contains(id), messages[index].reaction != item.reaction {
+            messages[index].reaction = item.reaction
+        }
     }
 
     public func resetForLogout() {
@@ -623,6 +683,7 @@ public final class ChatStore: ObservableObject {
     }
 
     private func resetOlderPaging() {
+        editedReactions.removeAll()
         hasOlder = false
         loadingOlder = false
         olderFailed = false

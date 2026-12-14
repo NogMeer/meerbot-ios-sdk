@@ -212,6 +212,8 @@ public struct HistoryMessage: Equatable {
     /// остальных сообщений и у старого сервера.
     public let buttons: [MessageButton]
     public let actions: [MessageAction]
+    public let replyTo: MessageQuote?
+    public let reaction: String?
 
     public init(
         id: Int,
@@ -223,7 +225,9 @@ public struct HistoryMessage: Equatable {
         clientMessageId: String? = nil,
         attachments: [Attachment] = [],
         buttons: [MessageButton] = [],
-        actions: [MessageAction]? = nil
+        actions: [MessageAction]? = nil,
+        replyTo: MessageQuote? = nil,
+        reaction: String? = nil
     ) {
         self.id = id
         self.role = role
@@ -235,6 +239,8 @@ public struct HistoryMessage: Equatable {
         self.attachments = attachments
         self.buttons = buttons
         self.actions = actions ?? MessageAction.legacy(buttons)
+        self.replyTo = replyTo
+        self.reaction = reaction
     }
 }
 
@@ -818,7 +824,9 @@ public actor APIClient {
                 clientMessageId: item["clientMessageId"] as? String,
                 attachments: (item["attachments"] as? [[String: Any]]).map(Attachment.parse) ?? [],
                 buttons: (item["buttons"] as? [[String: Any]]).map(MessageButton.parse) ?? [],
-                actions: MessageAction.parse(item["buttons"] as? [[String: Any]] ?? [])
+                actions: MessageAction.parse(item["buttons"] as? [[String: Any]] ?? []),
+                replyTo: MessageQuote.parse(item["replyTo"] as? [String: Any]),
+                reaction: (item["reaction"] as? String).flatMap { ChatMessage.reactions.contains($0) ? $0 : nil }
             )
         }
         // Страница старых (`before`) курсор догона не двигает: он — самое новое сообщение.
@@ -831,6 +839,21 @@ public actor APIClient {
             conversationId: json["conversationId"] as? Int,
             clientMessageIdsSupported: clientIdsSupported
         )
+    }
+
+    func setReaction(messageId: Int, emoji: String?) async throws {
+        guard messageId > 0, emoji.map(ChatMessage.reactions.contains) ?? true else {
+            throw MeerBotError.invalidResponse
+        }
+        var request = makeRequest(path: "/api/v1/mobile/messages/\(messageId)/reaction", method: "PUT")
+        request.setValue("Bearer \(try await validToken())", forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONEncoder().encode(["emoji": emoji])
+        let data = try await performAuthorized(request)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["messageId"] as? Int == messageId,
+              let reaction = json["reaction"],
+              emoji.map({ reaction as? String == $0 }) ?? (reaction is NSNull)
+        else { throw MeerBotError.invalidResponse }
     }
 
     func action(messageId: Int, buttonId: String? = nil, attachmentId: String? = nil, value: Int? = nil) async throws -> Int? {
@@ -941,9 +964,10 @@ public actor APIClient {
         _ text: String,
         clientMessageId: String?,
         uploadIds: [String] = [],
-        tap: ChatTap? = nil
+        tap: ChatTap? = nil,
+        replyToMessageId: Int? = nil
     ) -> AsyncThrowingStream<StreamEvent, Error> {
-        stream(text: text, clientMessageId: clientMessageId, uploadIds: uploadIds, tap: tap) { $0 }
+        stream(text: text, clientMessageId: clientMessageId, uploadIds: uploadIds, tap: tap, replyToMessageId: replyToMessageId) { $0 }
     }
 
     private func stream<Element: Sendable>(
@@ -951,6 +975,7 @@ public actor APIClient {
         clientMessageId: String?,
         uploadIds: [String],
         tap: ChatTap? = nil,
+        replyToMessageId: Int? = nil,
         map: @escaping @Sendable (StreamEvent) -> Element?
     ) -> AsyncThrowingStream<Element, Error> {
         AsyncThrowingStream { continuation in
@@ -961,6 +986,7 @@ public actor APIClient {
                         clientMessageId: clientMessageId,
                         uploadIds: uploadIds,
                         tap: tap,
+                        replyToMessageId: replyToMessageId,
                         allowRetry: true
                     ) { event in
                         if let element = map(event) { continuation.yield(element) }
@@ -981,6 +1007,7 @@ public actor APIClient {
         clientMessageId: String?,
         uploadIds: [String],
         tap: ChatTap?,
+        replyToMessageId: Int?,
         allowRetry: Bool,
         allowUnavailableRetry: Bool = true,
         yield: (StreamEvent) -> Void
@@ -996,6 +1023,7 @@ public actor APIClient {
         case let .quickReply(id): body["quickReplyId"] = id
         case nil: body["message"] = text
         }
+        if let replyToMessageId { body["replyToMessageId"] = replyToMessageId }
         if let clientMessageId { body["clientMessageId"] = clientMessageId }
         if !uploadIds.isEmpty { body["uploadIds"] = uploadIds }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -1026,6 +1054,7 @@ public actor APIClient {
                     clientMessageId: clientMessageId,
                     uploadIds: uploadIds,
                     tap: tap,
+                    replyToMessageId: replyToMessageId,
                     allowRetry: false,
                     allowUnavailableRetry: allowUnavailableRetry,
                     yield: yield
@@ -1041,6 +1070,7 @@ public actor APIClient {
                     clientMessageId: clientMessageId,
                     uploadIds: uploadIds,
                     tap: tap,
+                    replyToMessageId: replyToMessageId,
                     allowRetry: allowRetry,
                     allowUnavailableRetry: false,
                     yield: yield

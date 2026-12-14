@@ -240,11 +240,23 @@ public final class ChatController: ObservableObject {
         store.applyRating(messageId: messageId, buttonId: buttonId, value: result)
     }
 
-    private func send(_ text: String, tap: ChatTap?) {
+    @Published public private(set) var pendingReactions = Set<Int>()
+
+    public func setReaction(messageId: Int, emoji: String?) async throws {
+        guard store.messages.contains(where: { $0.quote?.id == messageId }),
+              pendingReactions.insert(messageId).inserted else { throw MeerBotError.cancelled }
+        let epoch = identityEpoch
+        defer { if identityEpoch == epoch { pendingReactions.remove(messageId) } }
+        try await client.setReaction(messageId: messageId, emoji: emoji)
+        guard identityEpoch == epoch else { throw MeerBotError.cancelled }
+        store.applyReaction(messageId: messageId, emoji: emoji)
+    }
+
+    private func send(_ text: String, tap: ChatTap?, replyTo: MessageQuote? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !store.sending, store.mode != .closed else { return }
         retryableText = nil
-        let userMessage = store.appendUserMessage(trimmed)
+        let userMessage = store.appendUserMessage(trimmed, replyTo: replyTo)
         pendingTaps[userMessage.id] = tap
         run(text: trimmed, userMessageId: userMessage.id)
     }
@@ -256,21 +268,30 @@ public final class ChatController: ObservableObject {
     /// превью-плашками), загрузка идёт следом. Сбой загрузки — строка помечается
     /// недоставленной, текст НЕ теряется (лежит в строке), «Повторить» повторяет и загрузку.
     public func send(_ text: String, attachments: [OutgoingAttachment]) {
+        send(text, attachments: attachments, replyTo: nil)
+    }
+
+    /// При устаревшей цитате хост сохраняет черновик и предлагает выбрать сообщение заново.
+    @discardableResult
+    public func send(_ text: String, attachments: [OutgoingAttachment] = [], replyTo: MessageQuote?) -> Bool {
+        guard !store.sending, store.mode != .closed else { return false }
+        if let replyTo, !store.messages.contains(where: { $0.quote == replyTo }) { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         // ≤10 — лишнее молча отсекаем на клиенте: сервер такой запрос всё равно отклонит.
         let files = Array(attachments.prefix(APIClient.maxAttachments))
         guard files.isEmpty == false else {
-            send(trimmed) // вложений не осталось — обычный текстовый путь
-            return
+            guard !trimmed.isEmpty else { return false }
+            send(trimmed, tap: nil, replyTo: replyTo)
+            return true
         }
-        guard !store.sending, store.mode != .closed else { return }
         retryableText = nil
         let previews = files.map {
             Attachment(mediaId: "", kind: $0.kind, mime: $0.mime, fileName: $0.fileName, size: $0.data.count)
         }
-        let userMessage = store.appendUserMessage(trimmed, attachments: previews)
+        let userMessage = store.appendUserMessage(trimmed, attachments: previews, replyTo: replyTo)
         pendingUploads[userMessage.id] = files
         runWithAttachments(text: trimmed, userMessageId: userMessage.id)
+        return true
     }
 
     /// Скачать байты вложения для показа (картинка). Проксирует к клиенту, чтобы вью не знали
@@ -298,7 +319,7 @@ public final class ChatController: ObservableObject {
     ///
     /// Отправка уже идёт или диалог закрыт — повтор молча игнорируется: второй поток поверх
     /// первого сломал бы и `sending`, и плейсхолдер ответа.
-    func retry(messageId: String) {
+    public func retry(messageId: String) {
         guard !store.sending, store.mode != .closed else { return }
         guard
             let message = store.messages.first(where: { $0.id == messageId }),
@@ -459,6 +480,7 @@ public final class ChatController: ObservableObject {
         sentSinceOpening = false
         awaitingDelivery.removeAll()
         pendingTaps.removeAll()
+        pendingReactions.removeAll()
         store.resetForIdentityChange()
         isReady = false
         retryableText = nil
@@ -610,6 +632,7 @@ public final class ChatController: ObservableObject {
         // Идентификатор отправки: сервер запишет сообщение под ним и узнает повтор, поэтому
         // «Повторить» после обрыва не создаёт второго сообщения и второго платного ответа.
         let clientMessageId = Self.clientMessageId(for: userMessageId)
+        let replyToMessageId = store.messages.first(where: { $0.id == userMessageId })?.replyTo?.id
         streamTask = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -620,7 +643,8 @@ public final class ChatController: ObservableObject {
             var serverFinished = false
             do {
                 for try await event in await self.client.sendMessage(
-                    text, clientMessageId: clientMessageId, uploadIds: uploadIds, tap: self.pendingTaps[userMessageId]
+                    text, clientMessageId: clientMessageId, uploadIds: uploadIds, tap: self.pendingTaps[userMessageId],
+                    replyToMessageId: replyToMessageId
                 ) {
                     // Смена identity отменяет задачу, но кадр, уже лежащий в буфере потока,
                     // мог бы дойти — в ленту нового пользователя.
@@ -1062,7 +1086,9 @@ public final class ChatController: ObservableObject {
                 timestamp: item.createdAt ?? Date(),
                 attachments: item.attachments,
                 buttons: item.buttons,
-                actions: item.actions
+                actions: item.actions,
+                replyTo: item.replyTo,
+                reaction: item.reaction
             )
         }
     }
