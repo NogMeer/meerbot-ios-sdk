@@ -162,6 +162,75 @@ final class ChatControllerTests: XCTestCase {
         XCTAssertEqual(message.managerReaction, "👍")
     }
 
+    func testRoutingHistoryCannotBecomeABroadcastOrReactionTarget() async throws {
+        stubRegister()
+        let joined: [String: Any] = [
+            "id": 7, "role": "system", "authorKind": "system", "content": "Менеджер подключен",
+            "routingEvent": "manager_joined", "createdAt": "2026-01-01T00:00:00.500+07:00",
+            "reaction": "🙏", "managerReaction": "👍",
+            "replyTo": ["id": 1, "text": "Текст", "authorKind": "user"],
+        ]
+        var resumed = joined
+        resumed["id"] = 8
+        resumed["routingEvent"] = "ai_resumed"
+        resumed["content"] = "Чат передан ИИ"
+        resumed["createdAt"] = "2026-01-01T00:01:00+07:00"
+        stubHistory([joined, resumed])
+        let controller = makeController()
+        controller.start()
+        try await waitUntil("загрузки событий") { controller.isReady }
+        let messages = controller.store.messages
+        XCTAssertEqual(messages.map(\.routingEvent), [.managerJoined, .aiResumed])
+        XCTAssertEqual(messages.first?.timestamp.timeIntervalSince1970, 1_767_200_400.5)
+        XCTAssertTrue(controller.store.nextReactionIds().isEmpty)
+        for row in messages {
+            XCTAssertFalse(row.isBroadcast)
+            XCTAssertNil(row.quote)
+            XCTAssertNil(row.reaction)
+            XCTAssertNil(row.managerReaction)
+            XCTAssertNil(row.replyTo)
+        }
+        XCTAssertFalse(controller.send("Ответ", replyTo: MessageQuote(id: 7, authorKind: "system", text: "Менеджер подключен")))
+        do {
+            try await controller.setReaction(messageId: 7, emoji: "👍")
+            XCTFail("У системной строки не должно быть реакций")
+        } catch MeerBotError.cancelled {}
+        XCTAssertTrue(StubURLProtocol.requests(path: "/api/v1/mobile/messages/7/reaction").isEmpty)
+        XCTAssertTrue(StubURLProtocol.requests(path: streamPath).isEmpty)
+    }
+
+    func testRoutingSSEIsDeduplicatedWithoutSkippingHistoryOrRestoringAnOlderMode() throws {
+        let raw = #"{"id":9,"role":"system","authorKind":"system","routingEvent":"manager_joined","content":"Менеджер подключен","createdAt":"2026-01-01T00:00:00Z"}"#
+        let event = try XCTUnwrap(ChatStreamEvent.routing(from: SSEEvent(name: "routing_event", data: raw)))
+        XCTAssertEqual(event.routingEvent, .managerJoined)
+        XCTAssertNil(ChatStreamEvent.routing(from: SSEEvent(name: "routing_event", data:
+            raw.replacingOccurrences(of: "manager_joined", with: "pending_escalation"))))
+        XCTAssertNil(ChatStreamEvent.routing(from: SSEEvent(name: "routing_event", data:
+            raw.replacingOccurrences(of: "system", with: "user"))))
+        let store = ChatStore()
+        let staleRead = store.nextReactionSequence()
+        let joined = ChatMessage(serverId: event.id, role: event.role, author: event.authorKind,
+                                 content: event.content, routingEvent: event.routingEvent)
+        store.appendRoutingEvent(joined)
+        store.appendRoutingEvent(joined)
+        store.setMode(.ai, fromHistory: staleRead)
+        XCTAssertEqual(store.mode, .human)
+        XCTAssertEqual(store.lastServerMessageId, 0)
+        XCTAssertEqual(store.messages.count, 1)
+        let prior = ChatMessage(serverId: 8, role: "user", content: "Вопрос")
+        _ = store.mergeServerMessages([prior, joined])
+        XCTAssertEqual(store.messages.map(\.serverId), [8, 9])
+        XCTAssertEqual(store.lastServerMessageId, 9)
+        let resumed = ChatMessage(serverId: 10, role: "system", author: "system",
+                                  content: "Чат передан ИИ", routingEvent: .aiResumed)
+        store.appendRoutingEvent(resumed)
+        store.appendRoutingEvent(joined)
+        XCTAssertEqual(store.mode, .ai)
+        XCTAssertEqual(store.messages.count, 3)
+        store.applyReaction(messageId: 9, emoji: "🙏")
+        XCTAssertNil(store.messages.first { $0.serverId == 9 }?.reaction)
+    }
+
     // MARK: Старт
 
     func testСтартРегистрируетУстройствоИПодтягиваетТред() async throws {
