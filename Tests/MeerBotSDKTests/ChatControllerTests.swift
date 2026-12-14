@@ -1707,3 +1707,32 @@ extension ChatControllerTests {
         XCTAssertTrue(StubURLProtocol.requests.isEmpty)
     }
 }
+
+extension ChatControllerTests {
+    func testInteractionExpiredUploadRequiresReattachingAndCannotRetryStaleId() async throws {
+        stubRegister()
+        StubURLProtocol.enqueue(path: "/api/v1/mobile/upload", .json([
+            "uploadId": "expired", "status": "ready", "kind": "document",
+            "mime": "text/plain", "fileName": "error.txt", "size": 4,
+        ]))
+        StubURLProtocol.enqueue(path: streamPath, .json([
+            "error": ["code": "attachment_not_found", "message": "Загрузите вложение заново"]
+        ], status: 400))
+        let controller = makeController()
+        stubHistory()
+        controller.start()
+        try await waitUntil("готовности") { controller.isReady }
+        let file = OutgoingAttachment(data: Data("test".utf8), fileName: "error.txt", mime: "text/plain")
+        XCTAssertTrue(controller.send("Отчёт", attachments: [file], replyTo: nil))
+        try await waitUntil("отказа сервера") { !controller.store.sending && controller.store.messages.first?.failed == true }
+        let failed = try XCTUnwrap(controller.store.messages.first)
+        XCTAssertEqual(failed.content, "Отчёт")
+        XCTAssertTrue(failed.requiresReattachment)
+        XCTAssertNil(controller.retryableText)
+        XCTAssertNil(controller.store.connectionError)
+        controller.retry(messageId: failed.id)
+        controller.retry()
+        XCTAssertFalse(controller.store.sending)
+        XCTAssertEqual(StubURLProtocol.requests(path: streamPath).count, 1)
+    }
+}

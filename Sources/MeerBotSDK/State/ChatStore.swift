@@ -174,6 +174,8 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     public var streaming: Bool
     /// Сообщение не доставлено (обрыв сети при отправке) — UI показывает возможность повтора.
     public var failed: Bool
+    public internal(set) var requiresReattachment = false
+    public var canRetry: Bool { failed && !requiresReattachment }
     public let timestamp: Date
     /// Вложения сообщения. У исходящего — сперва локальные превью (mediaId пуст), затем
     /// серверные (их проставляет слияние истории). У входящего/менеджерского — серверные.
@@ -433,6 +435,12 @@ public final class ChatStore: ObservableObject {
     public func setFailed(id: String, _ value: Bool) {
         guard let idx = messages.firstIndex(where: { $0.id == id }) else { return }
         messages[idx].failed = value
+    }
+
+    func markAttachmentExpired(id: String) {
+        guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
+        messages[index].failed = true
+        messages[index].requiresReattachment = true
     }
 
     public func removeMessage(id: String) {

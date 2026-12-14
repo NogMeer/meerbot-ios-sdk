@@ -36,7 +36,11 @@ struct MessageBubbleView: View {
                 }
                 MessageExtrasView(message: message, controller: controller)
                 if message.failed {
-                    if let onRetry {
+                    if message.requiresReattachment {
+                        Label("Не отправлено. Прикрепите файлы заново.", systemImage: "paperclip")
+                            .font(.caption)
+                            .foregroundColor(.red)
+                    } else if let onRetry {
                         Button(action: onRetry) {
                             Label("Не отправлено. Повторить", systemImage: "arrow.clockwise.circle")
                                 .font(.caption2)

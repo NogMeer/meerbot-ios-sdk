@@ -317,7 +317,7 @@ public final class ChatController: ObservableObject {
     /// пузырю, где баннера с текстом ошибки нет.
     public func retry() {
         if !isReady, retryableText == nil { start(); return }
-        guard let failed = store.messages.last(where: { $0.failed && $0.role == "user" }) else { return }
+        guard let failed = store.messages.last(where: { $0.canRetry && $0.role == "user" }) else { return }
         retry(messageId: failed.id)
     }
 
@@ -330,7 +330,7 @@ public final class ChatController: ObservableObject {
         guard
             let message = store.messages.first(where: { $0.id == messageId }),
             message.role == "user",
-            message.failed
+            message.canRetry
         else { return }
         retryableText = nil
         store.setFailed(id: messageId, false)
@@ -848,6 +848,14 @@ public final class ChatController: ObservableObject {
         if current { store.setSending(false) }
         store.finalizeAssistant(id: placeholderId)
         store.dropEmptyPlaceholder(id: placeholderId)
+        if let failure = error as? MeerBotError, failure.code == "attachment_not_found",
+           uploadedIds.removeValue(forKey: userMessageId) != nil {
+            // Сервер явно отклонил uploadId до приёма. Не отправлять текст отдельно
+            // и не предлагать повтор запроса, который уже не может пройти.
+            store.markAttachmentExpired(id: userMessageId)
+            if current { retryableText = nil }
+            return
+        }
         if current { store.setError(Self.message(for: error)) }
         let epoch = identityEpoch
 
@@ -991,7 +999,7 @@ public final class ChatController: ObservableObject {
             uploadedIds = uploadedIds.filter { live.contains($0.key) }
         }
         guard retryableText != nil else { return }
-        retryableText = store.messages.last(where: { $0.failed && $0.role == "user" })?.content
+        retryableText = store.messages.last(where: { $0.canRetry && $0.role == "user" })?.content
     }
 
     /// Полная история треда, ВЛИТАЯ в ленту.
