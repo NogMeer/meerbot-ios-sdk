@@ -68,6 +68,9 @@ public final class ChatController: ObservableObject {
     /// Файлы исходящих сообщений, ещё не загруженные или недогруженные (обрыв на upload).
     /// Ключ — id локальной строки; по нему `retry(messageId:)` повторяет загрузку.
     private var pendingUploads: [String: [OutgoingAttachment]] = [:]
+    // После upload сохраняем только идентификаторы. Обрыв до подтверждения или
+    // сбой генерации после него требуют того же тела запроса, даже без подписи.
+    private var uploadedIds: [String: [String]] = [:]
     /// Фоновый догон остановлен: сессию не восстановила даже перерегистрация (`device_*`,
     /// `jwt_*` после повтора). Крутить его дальше — две регистрации и две истории каждые
     /// 12 секунд без шанса на успех. Снимается явным действием: показ экрана, отправка,
@@ -277,8 +280,11 @@ public final class ChatController: ObservableObject {
         guard !store.sending, store.mode != .closed else { return false }
         if let replyTo, !store.messages.contains(where: { $0.quote == replyTo }) { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // ≤10 — лишнее молча отсекаем на клиенте: сервер такой запрос всё равно отклонит.
-        let files = Array(attachments.prefix(APIClient.maxAttachments))
+        guard attachments.count <= APIClient.maxAttachments else {
+            store.setError("Можно приложить до \(APIClient.maxAttachments) файлов. Разделите их на несколько сообщений.")
+            return false
+        }
+        let files = attachments
         guard files.isEmpty == false else {
             guard !trimmed.isEmpty else { return false }
             send(trimmed, tap: nil, replyTo: replyTo)
@@ -332,7 +338,7 @@ public final class ChatController: ObservableObject {
         if pendingUploads[messageId] != nil {
             runWithAttachments(text: message.content, userMessageId: messageId)
         } else {
-            run(text: message.content, userMessageId: messageId)
+            run(text: message.content, userMessageId: messageId, uploadIds: uploadedIds[messageId] ?? [])
         }
     }
 
@@ -366,7 +372,7 @@ public final class ChatController: ObservableObject {
                     uploadIds.append(result.uploadId)
                 }
                 guard self.identityEpoch == epoch else { return }
-                // Загрузка удалась — файлы больше не ждут повтора; уходит сама отправка.
+                self.uploadedIds[userMessageId] = uploadIds
                 self.pendingUploads[userMessageId] = nil
                 self.run(text: text, userMessageId: userMessageId, uploadIds: uploadIds)
             } catch {
@@ -476,6 +482,7 @@ public final class ChatController: ObservableObject {
         queuedSend = nil
         // Файлы прежнего человека не должны пережить смену: его лента стирается ниже.
         pendingUploads.removeAll()
+        uploadedIds.removeAll()
         quickReplies.removeAll()
         sentSinceOpening = false
         awaitingDelivery.removeAll()
@@ -978,6 +985,11 @@ public final class ChatController: ObservableObject {
             confirmDelivery(row.id)
         }
         pendingTaps = pendingTaps.filter { !isDelivered($0.key) }
+        if !uploadedIds.isEmpty {
+            // Режим менеджера сам по себе не подтверждает приём файла.
+            let live = Set(store.messages.map(\.id))
+            uploadedIds = uploadedIds.filter { live.contains($0.key) }
+        }
         guard retryableText != nil else { return }
         retryableText = store.messages.last(where: { $0.failed && $0.role == "user" })?.content
     }

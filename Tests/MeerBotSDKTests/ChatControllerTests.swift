@@ -1660,3 +1660,50 @@ extension ChatControllerTests {
         XCTAssertEqual(StubURLProtocol.requests(path: path).count, 2)
     }
 }
+
+extension ChatControllerTests {
+    func testInteractionReplyWithFileSurvivesDisconnectAfterUploadBeforeAcceptance() async throws {
+        stubRegister()
+        let uploadPath = "/api/v1/mobile/upload"
+        StubURLProtocol.enqueue(path: uploadPath, .json([
+            "uploadId": "file-1", "status": "ready", "kind": "document",
+            "mime": "text/plain", "fileName": "error.txt", "size": 4,
+        ]))
+        var dropped = StubResponse.sse("")
+        dropped.failure = URLError(.networkConnectionLost)
+        StubURLProtocol.enqueue(path: streamPath, dropped,
+            .sse("data: {\"choices\":[{\"delta\":{\"content\":\"Готово\"}}]}\n\ndata: [DONE]\n\n"))
+        let controller = makeController()
+        let original = ChatMessage(serverId: 8, role: "assistant", content: "Пришлите отчёт")
+        controller.store.replaceAll([original])
+        let reply = try XCTUnwrap(original.quote)
+        let file = OutgoingAttachment(data: Data("test".utf8), fileName: "error.txt", mime: "text/plain")
+        XCTAssertTrue(controller.send("", attachments: [file], replyTo: reply))
+        try await waitUntil("обрыва после загрузки") { controller.store.messages.contains { $0.failed } }
+        let failed = try XCTUnwrap(controller.store.messages.first { $0.failed })
+        XCTAssertEqual(StubURLProtocol.requests(path: streamPath).count, 1)
+        controller.retry(messageId: failed.id)
+        try await waitUntil("повтора вложения") { !controller.store.sending && controller.store.messages.last?.content == "Готово" }
+        let requests = StubURLProtocol.requests(path: streamPath)
+        XCTAssertEqual(requests.count, 2)
+        let clientId = try XCTUnwrap(requests.first?.body?["clientMessageId"] as? String)
+        for request in requests {
+            XCTAssertEqual(request.body?["clientMessageId"] as? String, clientId)
+            XCTAssertEqual(request.body?["replyToMessageId"] as? Int, 8)
+            XCTAssertEqual(request.body?["uploadIds"] as? [String], ["file-1"])
+        }
+    }
+}
+
+extension ChatControllerTests {
+    func testInteractionExcessFilesRejectsTheWholeMessageInsteadOfTruncating() {
+        let controller = makeController()
+        let file = OutgoingAttachment(data: Data("test".utf8), fileName: "error.txt", mime: "text/plain")
+        let files = Array(repeating: file, count: APIClient.maxAttachments + 1)
+        XCTAssertFalse(controller.send("Отчёт", attachments: files, replyTo: nil))
+        XCTAssertTrue(controller.store.messages.isEmpty)
+        XCTAssertFalse(controller.store.sending)
+        XCTAssertNotNil(controller.store.connectionError)
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
+    }
+}
