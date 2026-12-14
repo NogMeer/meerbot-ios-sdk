@@ -1196,12 +1196,22 @@ final class ChatControllerTests: XCTestCase {
             // Догон сразу после потока: сообщение на сервере есть, ответа нет.
             echoingHistory([
                 ["id": 501, "role": "user", "content": "привет", "clientMessageId": "$CLIENT_ID", "createdAt": now()],
+            ]),
+            echoingHistory([
+                ["id": 502, "role": "assistant", "content": "Ответ", "createdAt": now()],
             ])
         )
 
         let controller = makeController()
         controller.start()
         try await waitUntil("готовности сессии") { controller.isReady }
+        let banner = "Соединение прервано. Попробуйте ещё раз."
+        let subscription = controller.$retryableText.sink { text in
+            guard text != nil else { return }
+            XCTAssertEqual(controller.store.connectionError, banner, "Повтор сразу доступен с причиной ошибки")
+            XCTAssertEqual(controller.store.messages.first?.failed, true)
+        }
+        defer { subscription.cancel() }
         controller.send("привет")
 
         try await waitUntil("пометки недоставленным") { controller.retryableText != nil }
@@ -1209,6 +1219,13 @@ final class ChatControllerTests: XCTestCase {
         XCTAssertEqual(controller.store.messages.first?.serverId, 501, "приём подтверждён")
         XCTAssertEqual(contents(controller), ["привет"], "пустой пузырь ответа убран")
         XCTAssertFalse(controller.store.sending)
+        XCTAssertEqual(controller.store.connectionError, banner)
+
+        controller.refresh()
+        try await waitUntil("запоздалого ответа") { controller.store.lastServerMessageId == 502 }
+        XCTAssertNil(controller.store.connectionError)
+        XCTAssertNil(controller.retryableText)
+        XCTAssertEqual(controller.store.messages.first?.failed, false)
     }
 
     /// Диалог у менеджера: автоматического ответа не будет вовсе, и сообщение считается

@@ -24,6 +24,8 @@ public final class ChatController: ObservableObject {
     @Published public private(set) var isReady = false
     /// Текст, который не удалось отправить: UI показывает «Повторить».
     @Published public private(set) var retryableText: String?
+    // Между SSE error и завершением сверки истории повтор ещё не опубликован.
+    private var failedReplyID: String?
 
     /// Идентификатор текущего диалога, или `nil` пока диалог не заведён (посетитель ещё не
     /// написал первым, и заводить тред не на что).
@@ -559,6 +561,7 @@ public final class ChatController: ObservableObject {
             }
             // Баннер снимаем только если повторять нечего: иначе с экрана исчезла бы кнопка
             // «Повторить» вместе с сообщением о том, почему она там.
+            if let id = failedReplyID, store.isIdConfirmed(id), !store.isSettled(id) { return }
             if retryableText == nil { store.setError(nil) }
         } catch {
             guard identityEpoch == epoch else { return }
@@ -602,12 +605,16 @@ public final class ChatController: ObservableObject {
 
         let epoch = identityEpoch
         streamRunId += 1
+        failedReplyID = nil
         let runId = streamRunId
         // Идентификатор отправки: сервер запишет сообщение под ним и узнает повтор, поэтому
         // «Повторить» после обрыва не создаёт второго сообщения и второго платного ответа.
         let clientMessageId = Self.clientMessageId(for: userMessageId)
         streamTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.streamRunId == runId { self.failedReplyID = nil }
+            }
             // Сервер закончил ответ сам (`[DONE]`, ошибка, таймаут, рестарт) — отличает
             // завершённый поток от оборванного отменой.
             var serverFinished = false
@@ -756,6 +763,7 @@ public final class ChatController: ObservableObject {
             store.finalizeAssistant(id: placeholderId)
             store.dropEmptyPlaceholder(id: placeholderId)
             store.setSending(false)
+            if replyMissing(placeholderId: placeholderId) { failedReplyID = userMessageId }
             store.setError(MeerBotError.stream(code: code, message: message).userMessage)
             return true
 
