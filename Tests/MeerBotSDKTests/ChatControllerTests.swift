@@ -231,6 +231,107 @@ final class ChatControllerTests: XCTestCase {
         XCTAssertNil(store.messages.first { $0.serverId == 9 }?.reaction)
     }
 
+    private var receiptPath: String { messagesPath + "/read" }
+
+    private func unreadHistory(_ thread: Int) -> StubResponse {
+        .json([
+            "conversationId": thread, "unreadCount": 6, "firstUnreadMessageId": 1,
+            "lastUnreadMessageId": 9, "mode": "human", "hasMore": false,
+            "messages": [
+                ["id": 7, "role": "user", "content": "Вопрос", "createdAt": now()],
+                ["id": 8, "role": "assistant", "content": "Прочитано", "createdAt": now(),
+                 "visitorFirstReadAt": "2026-01-01T00:00:00Z", "isUnread": false],
+                ["id": 9, "role": "assistant", "authorKind": "manager", "content": "Ответ",
+                 "createdAt": now(), "isUnread": true],
+            ] as [[String: Any]],
+        ])
+    }
+
+    private func acceptedRead(_ thread: Int, id: Int = 9) -> StubResponse {
+        .json([
+            "conversationId": thread, "unreadCount": 5, "firstUnreadMessageId": 1, "lastUnreadMessageId": 6,
+            "receipts": [["messageId": id, "firstReadAt": "2026-01-01T00:00:01.100Z"]],
+        ])
+    }
+
+    func testOnlyDeliveredIncomingRepliesCanBeRead() {
+        XCTAssertTrue(ChatMessage(serverId: 3, role: "assistant", content: "Ответ").canMarkRead)
+        XCTAssertFalse(ChatMessage(role: "assistant", content: "Локальное").canMarkRead)
+        XCTAssertFalse(ChatMessage(serverId: 2, role: "user", content: "Моё").canMarkRead)
+        XCTAssertFalse(ChatMessage(serverId: 2, role: "system", author: "system", content: "Рассылка").canMarkRead)
+        XCTAssertFalse(ChatMessage(serverId: 3, role: "assistant", content: "Поток", streaming: true).canMarkRead)
+        XCTAssertFalse(ChatMessage(serverId: 4, role: "assistant", content: "Сбой", failed: true).canMarkRead)
+        XCTAssertFalse(ChatMessage(serverId: 5, role: "assistant", content: "Ответ", visitorFirstReadAt: Date()).canMarkRead)
+    }
+
+    func testMarkReadRefusesDuplicateIdsWrongThreadAndUnexpectedReceipt() async throws {
+        let client = makeClient()
+        stubRegister()
+        StubURLProtocol.enqueue(path: receiptPath, acceptedRead(12), acceptedRead(11, id: 8))
+        for ids in [[], [0], [9, 9], Array(1...51), [9], [9]] {
+            do {
+                _ = try await client.markRead(conversationId: 11, messageIds: ids)
+                XCTFail("Подтверждение должно принадлежать запрошенной строке и диалогу")
+            } catch MeerBotError.invalidResponse {}
+        }
+        XCTAssertEqual(StubURLProtocol.requests(path: receiptPath).count, 2)
+    }
+
+    func testVisibleReadSurvivesStalePageAndDoesNotDoublePost() async throws {
+        let thread = 8101
+        let gate = StubGate()
+        defer { gate.open() }
+        var stale = unreadHistory(thread)
+        stale.gate = gate
+        stubRegister()
+        StubURLProtocol.enqueue(path: messagesPath, unreadHistory(thread), unreadHistory(thread), stale)
+        StubURLProtocol.enqueue(path: receiptPath, acceptedRead(thread))
+        let controller = makeController()
+        await controller.refreshUnread()
+        XCTAssertEqual(controller.unread?.unreadCount, 6)
+        XCTAssertTrue(controller.store.messages.isEmpty)
+        controller.markRead(messageId: 9)
+        controller.start()
+        try await waitUntil("загрузки истории") { controller.isReady }
+        XCTAssertEqual(controller.unread?.unreadCount, 6)
+        XCTAssertTrue(StubURLProtocol.requests(path: receiptPath).isEmpty)
+        let refresh = Task { await controller.refreshUnread() }
+        try await waitUntil("запроса старой страницы") { StubURLProtocol.requests(path: self.messagesPath).count == 3 }
+        for id in [7, 8, 9, 9, 10] { controller.markRead(messageId: id) }
+        try await waitUntil("подтверждения") { controller.unread?.unreadCount == 5 }
+        gate.open()
+        await refresh.value
+        XCTAssertEqual(controller.unread?.unreadCount, 5)
+        XCTAssertFalse(try XCTUnwrap(controller.store.messages.last).canMarkRead)
+        let requests = StubURLProtocol.requests(path: receiptPath)
+        XCTAssertEqual(requests.count, 1)
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(request.method, "POST")
+        XCTAssertEqual(request.body?["conversationId"] as? Int, thread)
+        XCTAssertEqual(request.body?["messageIds"] as? [Int], [9])
+        let history = try XCTUnwrap(StubURLProtocol.requests(path: messagesPath).first)
+        XCTAssertTrue(history.url.query?.contains("receipts=1") == true)
+    }
+
+    func testReadFailureKeepsBadgeAndRestoresQueuedIdsWhenReopening() async throws {
+        let thread = 8102
+        stubRegister()
+        StubURLProtocol.enqueue(path: messagesPath, unreadHistory(thread))
+        StubURLProtocol.enqueue(path: receiptPath, .json(["error": "unavailable"], status: 503), acceptedRead(thread))
+        let first = makeController()
+        first.start()
+        try await waitUntil("старта") { first.isReady }
+        first.markRead(messageId: 9)
+        try await waitUntil("первой попытки") { StubURLProtocol.requests(path: self.receiptPath).count == 1 }
+        first.stop()
+        XCTAssertEqual(first.unread?.unreadCount, 6)
+        XCTAssertTrue(try XCTUnwrap(first.store.messages.last).canMarkRead)
+        let second = makeController()
+        await second.refreshUnread()
+        try await waitUntil("повтора после сверки") { second.unread?.unreadCount == 5 }
+        XCTAssertEqual(StubURLProtocol.requests(path: receiptPath).map { $0.body?["messageIds"] as? [Int] }, [[9], [9]])
+    }
+
     // MARK: Старт
 
     func testСтартРегистрируетУстройствоИПодтягиваетТред() async throws {
