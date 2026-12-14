@@ -415,7 +415,9 @@ public final class ChatStore: ObservableObject {
                 content: content,
                 attachments: attachments,
                 buttons: buttons,
-                actions: actions
+                actions: actions,
+                replyTo: replyTo,
+                reaction: reaction
             )
         )
     }

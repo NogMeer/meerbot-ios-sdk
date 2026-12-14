@@ -1548,3 +1548,115 @@ extension ChatControllerTests {
         XCTAssertEqual(StubURLProtocol.requests(path: messagesPath).count, requests)
     }
 }
+
+extension ChatControllerTests {
+    func testInteractionHistoryPreservesReplyAndFiltersInvalidValues() async throws {
+        stubRegister()
+        var valid = row(3)
+        valid["replyTo"] = ["id": 2, "authorKind": "manager", "text": "Уточните модель"]
+        valid["reaction"] = "❤️"
+        var malformed = row(4)
+        malformed["replyTo"] = ["id": 0, "authorKind": "service", "text": "скрыто"]
+        malformed["reaction"] = "не реакция"
+        stubHistory([valid, malformed, row(5)])
+        let controller = makeController()
+        controller.start()
+        try await waitUntil("истории") { controller.isReady }
+        let messages = controller.store.messages
+        XCTAssertEqual(messages.map(\.reaction), ["❤️", nil, nil])
+        XCTAssertEqual(messages.map(\.replyTo), [MessageQuote(id: 2, authorKind: "manager", text: "Уточните модель"), nil, nil])
+    }
+
+    func testInteractionBroadcastKeepsMetadataOnRepeatedEvent() throws {
+        let store = ChatStore()
+        let reply = MessageQuote(id: 1, authorKind: "user", text: "Добрый день")
+        store.appendBroadcastMessage(content: "Обновление", serverId: 2, replyTo: reply, reaction: "🙏")
+        store.appendBroadcastMessage(content: "Обновление", serverId: 2)
+        let message = try XCTUnwrap(store.messages.first)
+        XCTAssertEqual(store.messages.count, 1)
+        XCTAssertEqual(message.replyTo, reply)
+        XCTAssertEqual(message.reaction, "🙏")
+        XCTAssertEqual(message.quote, MessageQuote(id: 2, authorKind: "system", text: "Обновление"))
+    }
+
+    func testInteractionQuoteRequiresStableMessageAndLimitsUnicodeScalars() {
+        let content = "\t 👋  \n " + String(repeating: "я", count: 201)
+        let message = ChatMessage(serverId: 7, role: "assistant", author: "manager", content: content)
+        XCTAssertEqual(message.quote, MessageQuote(id: 7, authorKind: "manager", text: "👋 " + String(repeating: "я", count: 198)))
+        XCTAssertNil(ChatMessage(role: "user", content: "локально").quote)
+        XCTAssertNil(ChatMessage(serverId: 1, role: "assistant", content: "часть", streaming: true).quote)
+        XCTAssertNil(ChatMessage(serverId: 2, role: "user", content: "сбой", failed: true).quote)
+        XCTAssertNil(ChatMessage(serverId: 3, role: "system", content: "событие").quote)
+    }
+
+    func testInteractionReplyIsRetriedWithOriginalIdAndWithoutClientPreview() async throws {
+        stubRegister()
+        var dropped = StubResponse.sse("")
+        dropped.failure = URLError(.networkConnectionLost)
+        StubURLProtocol.enqueue(path: streamPath, dropped,
+            .sse("data: {\"choices\":[{\"delta\":{\"content\":\"Готово\"}}]}\n\ndata: [DONE]\n\n"))
+        let controller = makeController()
+        let original = ChatMessage(serverId: 8, role: "assistant", content: "Исходный текст")
+        controller.store.replaceAll([original])
+        let reply = try XCTUnwrap(original.quote)
+        XCTAssertFalse(controller.send(" ", replyTo: reply))
+        XCTAssertFalse(controller.send("Ответ", replyTo: MessageQuote(id: 8, authorKind: "ai", text: "Подмена")))
+        XCTAssertTrue(controller.send(" Ответ ", replyTo: reply))
+        XCTAssertFalse(controller.send("Дубль", replyTo: reply))
+        try await waitUntil("обрыва") { controller.retryableText != nil }
+        let failed = try XCTUnwrap(controller.store.messages.first { $0.failed })
+        XCTAssertEqual(failed.replyTo, reply)
+        controller.retry(messageId: failed.id)
+        try await waitUntil("повтора") { !controller.store.sending && controller.store.messages.last?.content == "Готово" }
+        let requests = StubURLProtocol.requests(path: streamPath)
+        XCTAssertEqual(requests.count, 2)
+        let clientId = try XCTUnwrap(requests.first?.body?["clientMessageId"] as? String)
+        for request in requests {
+            XCTAssertEqual(request.body?["clientMessageId"] as? String, clientId)
+            XCTAssertEqual(request.body?["replyToMessageId"] as? Int, 8)
+            XCTAssertEqual(request.body?["message"] as? String, "Ответ")
+            XCTAssertNil(request.body?["replyTo"])
+        }
+        XCTAssertEqual(controller.store.messages.filter { $0.role == "user" }.map(\.replyTo), [reply])
+    }
+
+    func testInteractionReactionPutReplaceRemoveAndIgnoreLateHistory() async throws {
+        stubRegister()
+        let path = "/api/v1/mobile/messages/9/reaction"
+        StubURLProtocol.enqueue(path: path,
+            .json(["messageId": 9, "reaction": "👍"]),
+            .json(["messageId": 9, "reaction": "😂"]),
+            .json(["messageId": 9, "reaction": NSNull()]))
+        let controller = makeController()
+        controller.store.replaceAll([ChatMessage(serverId: 9, role: "user", content: "Вопрос")])
+        for value in ["👍", "😂", nil] {
+            try await controller.setReaction(messageId: 9, emoji: value)
+            XCTAssertEqual(controller.store.messages.first?.reaction, value)
+            XCTAssertTrue(controller.pendingReactions.isEmpty)
+        }
+        let requests = StubURLProtocol.requests(path: path)
+        XCTAssertEqual(requests.map(\.method), ["PUT", "PUT", "PUT"])
+        XCTAssertEqual(requests.compactMap { $0.body?["emoji"] as? String }, ["👍", "😂"])
+        XCTAssertTrue(requests.last?.body?["emoji"] is NSNull)
+        controller.store.mergeServerMessages([ChatMessage(serverId: 9, role: "user", content: "Вопрос", reaction: "👍")], clientIds: [:])
+        XCTAssertNil(controller.store.messages.first?.reaction)
+        XCTAssertTrue(StubURLProtocol.requests(path: streamPath).isEmpty)
+    }
+
+    func testInteractionRejectedOrMismatchedReactionLeavesPreviousValue() async throws {
+        stubRegister()
+        let path = "/api/v1/mobile/messages/6/reaction"
+        StubURLProtocol.enqueue(path: path, .json(["messageId": 7, "reaction": "👎"]), .json(["messageId": 6]))
+        let controller = makeController()
+        controller.store.replaceAll([ChatMessage(serverId: 6, role: "assistant", content: "Ответ", reaction: "👍")])
+        for emoji in ["не эмодзи", "👎", nil] {
+            do {
+                try await controller.setReaction(messageId: 6, emoji: emoji)
+                XCTFail("Недопустимое подтверждение реакции")
+            } catch MeerBotError.invalidResponse {}
+            XCTAssertEqual(controller.store.messages.first?.reaction, "👍")
+            XCTAssertTrue(controller.pendingReactions.isEmpty)
+        }
+        XCTAssertEqual(StubURLProtocol.requests(path: path).count, 2)
+    }
+}
