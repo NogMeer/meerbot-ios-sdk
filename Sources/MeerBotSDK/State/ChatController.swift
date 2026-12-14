@@ -41,6 +41,17 @@ public final class ChatController: ObservableObject {
     /// используйте идентификатор, который передали в identity-токене.
     @Published public private(set) var conversationId: Int?
 
+    @Published public private(set) var unread: ChatUnread?
+    @Published public private(set) var historyRevision = 0
+    /// Только фактически подтверждённые строки, в том числе при повторе после перезапуска.
+    public let readReceipts = PassthroughSubject<ChatReadResult, Never>()
+    private var readSequence = 0
+    private var readScope: String?
+    private var readTask: Task<Void, Never>?
+    private var pendingReads = Set<Int>()
+    private var unreadRequest: UUID?
+    private static let readLog = Logger(subsystem: "MeerBotSDK", category: "receipts")
+
     private var streamTask: Task<Void, Never>?
     private var startTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
@@ -437,6 +448,113 @@ public final class ChatController: ObservableObject {
         }
     }
 
+    /// Обновление счётчика не открывает экран и не сдвигает курсор ленты.
+    public func refreshUnread() async {
+        guard pendingIdentityChanges == 0, unreadRequest == nil else { return }
+        let epoch = identityEpoch
+        let request = UUID()
+        unreadRequest = request
+        defer { if unreadRequest == request { unreadRequest = nil } }
+        let sequence = store.nextReactionSequence()
+        do {
+            let page = try await client.history(limit: 1)
+            guard epoch == identityEpoch, !Task.isCancelled else { return }
+            let changed = await applyDeviceChangeIfNeeded()
+            guard epoch == identityEpoch, !Task.isCancelled else { return }
+            if changed && screenVisible { try await loadHistory(); return }
+            updateUnread(page, sequence: sequence)
+        } catch {
+            guard epoch == identityEpoch, !Task.isCancelled else { return }
+            Self.readLog.warning("Счётчик чата недоступен: \((error as? MeerBotError)?.code ?? "transport", privacy: .public)")
+        }
+    }
+
+    /// UI зовёт только после непрерывного показа входящего сообщения.
+    public func markRead(messageId: Int) {
+        guard screenVisible, isReady, pendingIdentityChanges == 0,
+              let thread = unread?.conversationId, thread == conversationId, readScope != nil,
+              store.messages.contains(where: { $0.serverId == messageId && $0.canMarkRead }),
+              pendingReads.insert(messageId).inserted else { return }
+        persistReads()
+        flushReads()
+    }
+
+    private var readKey: String? {
+        guard let scope = readScope, let thread = unread?.conversationId else { return nil }
+        return "meerbot.read.\(scope).\(thread)"
+    }
+
+    private func persistReads() {
+        guard let key = readKey else { return }
+        if pendingReads.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
+        else { UserDefaults.standard.set(Array(pendingReads), forKey: key) }
+    }
+
+    private func resetUnread() {
+        unreadRequest = nil
+        readTask?.cancel()
+        readTask = nil
+        pendingReads.removeAll()
+        readScope = nil
+        unread = nil
+    }
+
+    private func updateUnread(_ page: HistoryPage, sequence: Int) {
+        guard sequence > readSequence, let state = page.unread, let scope = page.receiptScope else { return }
+        readSequence = sequence
+        let changed = readScope != scope || unread?.conversationId != state.conversationId
+        if changed {
+            resetUnread()
+            readScope = scope
+        }
+        if unread != state { unread = state }
+        if let id = state.conversationId, conversationId != id { conversationId = id }
+        if changed, let key = readKey, let saved = UserDefaults.standard.array(forKey: key) as? [Int] {
+            pendingReads = Set(saved.filter { $0 > 0 && $0 <= Int32.max })
+        }
+        var known: [Int: Date] = [:]
+        for row in page.messages where row.role == "assistant" { known[row.id] = row.visitorFirstReadAt }
+        if !known.isEmpty {
+            store.applyReceipts(known)
+            readReceipts.send(ChatReadResult(unread: state, receipts: known))
+        }
+        flushReads()
+    }
+
+    private func flushReads() {
+        guard readTask == nil, !pendingReads.isEmpty, let thread = unread?.conversationId,
+              let scope = readScope, thread == conversationId else { return }
+        let epoch = identityEpoch
+        readTask = Task { [weak self] in
+            // Строки одного кадра уходят пакетом. Запись на диск уже состоялась.
+            do { try await Task.sleep(nanoseconds: 60_000_000) } catch { return }
+            guard let self, !Task.isCancelled, epoch == self.identityEpoch else { return }
+            defer { if !Task.isCancelled { self.readTask = nil } }
+            while !self.pendingReads.isEmpty, !Task.isCancelled, self.conversationId == thread {
+                let batch = Array(self.pendingReads.sorted().prefix(50))
+                do {
+                    let result = try await self.client.markRead(conversationId: thread, messageIds: batch, scope: scope)
+                    guard epoch == self.identityEpoch, !Task.isCancelled, self.conversationId == thread else { return }
+                    self.pendingReads.subtract(result.receipts.keys)
+                    self.persistReads()
+                    self.store.applyReceipts(result.receipts)
+                    // GET, начатый до завершения записи, может принести старый счётчик.
+                    self.readSequence = self.store.nextReactionSequence()
+                    if self.unread != result.unread { self.unread = result.unread }
+                    self.readReceipts.send(result)
+                    guard result.receipts.count == batch.count else {
+                        Self.readLog.warning("Часть прочтений не подтверждена, повтор после сверки истории")
+                        return
+                    }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    Self.readLog.warning("Прочтения сохранены до следующей сверки: \((error as? MeerBotError)?.code ?? "transport", privacy: .public)")
+                    return
+                }
+            }
+        }
+    }
+
     public func stop() {
         screenVisible = false
         screenRevision += 1
@@ -470,6 +588,7 @@ public final class ChatController: ObservableObject {
     func beginIdentityChange() {
         pendingIdentityChanges += 1
         identityEpoch += 1
+        resetUnread()
         stopPolling()
         streamTask?.cancel()
         streamTask = nil
@@ -954,6 +1073,7 @@ public final class ChatController: ObservableObject {
         guard changes != seenDeviceChanges else { return false }
         seenDeviceChanges = changes
         store.resetForDeviceChange()
+        resetUnread()
         conversationId = nil
         return true
     }
@@ -999,7 +1119,8 @@ public final class ChatController: ObservableObject {
     private func mergeServerPage(_ page: HistoryPage, sequence: Int) {
         // Поддержку признаём по НАЛИЧИЮ ключа у строки пользователя (пусть и со значением
         // `null`): по значению старый сервер не отличить от строк, записанных до 0.2.9.
-        if let id = page.conversationId, id > 0, id != conversationId { conversationId = id }
+        updateUnread(page, sequence: sequence)
+        if page.unread == nil, let id = page.conversationId, id > 0, id != conversationId { conversationId = id }
         if page.clientMessageIdsSupported { store.noteClientIdsSupported() }
         var clientIds: [Int: String] = [:]
         for item in page.messages {
@@ -1049,6 +1170,21 @@ public final class ChatController: ObservableObject {
         if reopening, page.hasMore { store.retainTail(limit) }
         // Хвост без курсора: `hasMore` — «выше есть старее».
         store.setHasOlder(page.hasMore)
+        // С последнего непрочитанного могли прийти десятки своих и служебных строк.
+        // Не оставляем дыр в курсорах и не дочитываем весь тред без необходимости.
+        while store.hasOlder, let last = unread?.lastUnreadMessageId,
+              let before = store.oldestServerMessageId, last < before {
+            let devices = seenDeviceChanges
+            let sequence = store.nextReactionSequence()
+            let older = try await client.history(before: before, limit: Self.olderPageLimit)
+            let current = await client.deviceChanges
+            try Task.checkCancellation()
+            guard identityEpoch == epoch, devices == current, older.conversationId == conversationId else { return }
+            mergeServerPage(older, sequence: sequence)
+            store.setHasOlder(older.hasMore)
+            if store.oldestServerMessageId == before { break }
+        }
+        historyRevision += 1
     }
 
     /// Подгрузить страницу более старых сообщений — экран зовёт, когда пользователь докрутил
@@ -1131,7 +1267,9 @@ public final class ChatController: ObservableObject {
             buttons: item.buttons,
             actions: item.actions,
             replyTo: item.replyTo,
-            routingEvent: item.routingEvent
+            routingEvent: item.routingEvent,
+            visitorFirstReadAt: item.visitorFirstReadAt,
+            isUnread: item.isUnread
         )
     }
 

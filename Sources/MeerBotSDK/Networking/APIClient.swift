@@ -223,6 +223,39 @@ public enum ChatRoutingEvent: String, Sendable {
     case aiResumed = "ai_resumed"
 }
 
+/// Согласованный снимок всего треда, включая строки вне запрошенной страницы.
+public struct ChatUnread: Equatable, Sendable {
+    public let conversationId: Int?
+    public let unreadCount: Int
+    public let firstUnreadMessageId: Int?
+    public let lastUnreadMessageId: Int?
+
+    static func number(_ value: Any?, minimum: Int = 1) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let id = Int(exactly: number), id >= minimum, id <= Int32.max else { return nil }
+        return id
+    }
+
+    static func parse(_ json: [String: Any]) -> Self? {
+        let thread = number(json["conversationId"])
+        let first = number(json["firstUnreadMessageId"])
+        let last = number(json["lastUnreadMessageId"])
+        guard let count = number(json["unreadCount"], minimum: 0),
+              thread != nil || json["conversationId"] is NSNull else { return nil }
+        if count == 0 {
+            guard json["firstUnreadMessageId"] is NSNull, json["lastUnreadMessageId"] is NSNull else { return nil }
+        } else {
+            guard thread != nil, let first, let last, first <= last, (count == 1) == (first == last) else { return nil }
+        }
+        return Self(conversationId: thread, unreadCount: count, firstUnreadMessageId: first, lastUnreadMessageId: last)
+    }
+}
+
+public struct ChatReadResult: Equatable, Sendable {
+    public let unread: ChatUnread
+    public let receipts: [Int: Date]
+}
+
 public struct HistoryMessage: Equatable, Sendable {
     public let id: Int
     public let role: String
@@ -250,6 +283,8 @@ public struct HistoryMessage: Equatable, Sendable {
     public let reaction: String?
     public let managerReaction: String?
     public let routingEvent: ChatRoutingEvent?
+    public let visitorFirstReadAt: Date?
+    public let isUnread: Bool
 
     public init(
         id: Int,
@@ -265,7 +300,9 @@ public struct HistoryMessage: Equatable, Sendable {
         replyTo: MessageQuote? = nil,
         reaction: String? = nil,
         managerReaction: String? = nil,
-        routingEvent: ChatRoutingEvent? = nil
+        routingEvent: ChatRoutingEvent? = nil,
+        visitorFirstReadAt: Date? = nil,
+        isUnread: Bool = false
     ) {
         self.id = id
         self.role = role
@@ -281,6 +318,8 @@ public struct HistoryMessage: Equatable, Sendable {
         self.reaction = reaction
         self.managerReaction = managerReaction
         self.routingEvent = routingEvent
+        self.visitorFirstReadAt = visitorFirstReadAt
+        self.isUnread = isUnread && visitorFirstReadAt == nil
     }
 
     static func timestamp(_ value: Any?) -> Date? {
@@ -308,6 +347,8 @@ public struct HistoryMessage: Equatable, Sendable {
 public struct HistoryPage: Equatable {
     public let conversationId: Int?
     public let messages: [HistoryMessage]
+    public let unread: ChatUnread?
+    let receiptScope: String?
     public let reactions: [MessageReactions]
     let messageReactions: [MessageReactions]
     public let hasMore: Bool
@@ -327,7 +368,9 @@ public struct HistoryPage: Equatable {
         conversationId: Int? = nil,
         clientMessageIdsSupported: Bool = false,
         reactions: [MessageReactions] = [],
-        messageReactions: [MessageReactions] = []
+        messageReactions: [MessageReactions] = [],
+        unread: ChatUnread? = nil,
+        receiptScope: String? = nil
     ) {
         self.conversationId = conversationId
         self.messages = messages
@@ -336,6 +379,8 @@ public struct HistoryPage: Equatable {
         self.clientMessageIdsSupported = clientMessageIdsSupported
         self.reactions = reactions
         self.messageReactions = messageReactions
+        self.unread = unread
+        self.receiptScope = receiptScope
     }
 }
 
@@ -843,7 +888,8 @@ public actor APIClient {
             url: config.baseURL.appendingPathComponent("/api/v1/mobile/messages"),
             resolvingAgainstBaseURL: false
         )
-        var query = [URLQueryItem(name: "limit", value: String(limit))]
+        var query = [URLQueryItem(name: "limit", value: String(limit)),
+                     URLQueryItem(name: "receipts", value: "1")]
         if let since {
             query.append(URLQueryItem(name: "since", value: String(since)))
         }
@@ -910,7 +956,9 @@ public actor APIClient {
                 actions: MessageAction.parse(item["buttons"] as? [[String: Any]] ?? []),
                 replyTo: MessageQuote.parse(item["replyTo"] as? [String: Any]),
                 reaction: state?.reaction,
-                managerReaction: state?.managerReaction
+                managerReaction: state?.managerReaction,
+                visitorFirstReadAt: HistoryMessage.timestamp(item["visitorFirstReadAt"]),
+                isUnread: item["isUnread"] as? Bool == true
             )
         }
         // Страница старых (`before`) курсор догона не двигает: он — самое новое сообщение.
@@ -923,8 +971,51 @@ public actor APIClient {
             conversationId: json["conversationId"] as? Int,
             clientMessageIdsSupported: clientIdsSupported,
             reactions: reactions,
-            messageReactions: messageReactions
+            messageReactions: messageReactions,
+            unread: ChatUnread.parse(json),
+            receiptScope: receiptScope
         )
+    }
+
+    /// На диске только id строк. Область не раскрывает ключ, пользователя или устройство.
+    private var receiptScope: String? {
+        guard let device = knownDeviceId else { return nil }
+        let parts = [config.baseURL.absoluteString, config.apiKey, device, identityToken.map { Self.subjectKey(of: $0) } ?? ""]
+        return AppliedIdentityStore(defaults: flagStore.defaults).digest(
+            subject: parts.joined(separator: "\n"), installationId: installationId
+        )
+    }
+
+    public func markRead(conversationId: Int, messageIds: [Int]) async throws -> ChatReadResult {
+        try await markRead(conversationId: conversationId, messageIds: messageIds, scope: nil)
+    }
+
+    func markRead(conversationId: Int, messageIds: [Int], scope: String?) async throws -> ChatReadResult {
+        let requested = Set(messageIds)
+        guard conversationId > 0, conversationId <= Int32.max, (1...50).contains(messageIds.count),
+              requested.count == messageIds.count, requested.allSatisfy({ $0 > 0 && $0 <= Int32.max })
+        else { throw MeerBotError.invalidResponse }
+        let epoch = generation
+        var request = makeRequest(path: "/api/v1/mobile/messages/read", method: "POST")
+        request.setValue("Bearer \(try await validToken())", forHTTPHeaderField: "Authorization")
+        guard generation == epoch, scope == nil || scope == receiptScope else { throw MeerBotError.cancelled }
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "conversationId": conversationId, "messageIds": messageIds
+        ])
+        // Сменившуюся сессию перепроверит следующая история. Повтор с JWT
+        // другого устройства здесь недопустим.
+        let data = try await performAuthorized(request, allowRetry: false)
+        guard generation == epoch, scope == nil || scope == receiptScope else { throw MeerBotError.cancelled }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let unread = ChatUnread.parse(json), unread.conversationId == conversationId,
+              let rows = json["receipts"] as? [[String: Any]] else { throw MeerBotError.invalidResponse }
+        var receipts: [Int: Date] = [:]
+        for row in rows {
+            guard let id = ChatUnread.number(row["messageId"]), requested.contains(id), receipts[id] == nil,
+                  let date = HistoryMessage.timestamp(row["firstReadAt"]) else { throw MeerBotError.invalidResponse }
+            receipts[id] = date
+        }
+        return ChatReadResult(unread: unread, receipts: receipts)
     }
 
     func setReaction(messageId: Int, emoji: String?) async throws {

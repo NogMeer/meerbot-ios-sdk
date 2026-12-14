@@ -187,6 +187,15 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     public var reaction: String?
     public var managerReaction: String?
     public let routingEvent: ChatRoutingEvent?
+    public internal(set) var visitorFirstReadAt: Date?
+    public internal(set) var isUnread: Bool
+
+    /// Старые ответы тоже можно прочесть, даже если они не влияют на счётчик.
+    public var canMarkRead: Bool {
+        guard let serverId, serverId > 0, serverId <= Int32.max else { return false }
+        return role == "assistant" && routingEvent == nil && !streaming && !failed && visitorFirstReadAt == nil
+    }
+
     public static let reactions = ["👍", "👎", "❤️", "😂", "😮", "🙏"]
 
     public var quote: MessageQuote? {
@@ -217,7 +226,9 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         replyTo: MessageQuote? = nil,
         reaction: String? = nil,
         managerReaction: String? = nil,
-        routingEvent: ChatRoutingEvent? = nil
+        routingEvent: ChatRoutingEvent? = nil,
+        visitorFirstReadAt: Date? = nil,
+        isUnread: Bool = false
     ) {
         self.id = id
         self.serverId = serverId
@@ -235,6 +246,8 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         self.reaction = reaction
         self.managerReaction = managerReaction
         self.routingEvent = routingEvent
+        self.visitorFirstReadAt = visitorFirstReadAt
+        self.isUnread = isUnread && visitorFirstReadAt == nil
     }
 }
 
@@ -723,8 +736,26 @@ public final class ChatStore: ObservableObject {
         reactionReads[id] = reads
     }
 
+    func applyReceipts(_ receipts: [Int: Date]) {
+        guard !receipts.isEmpty else { return }
+        for i in messages.indices {
+            guard let id = messages[i].serverId, let date = receipts[id],
+                  messages[i].role == "assistant", messages[i].visitorFirstReadAt == nil else { continue }
+            messages[i].visitorFirstReadAt = date
+            messages[i].isUnread = false
+        }
+    }
+
     private func mergeServerDetails(_ item: ChatMessage, at index: Int) {
         guard let id = item.serverId, messages[index].routingEvent == nil, item.routingEvent == nil else { return }
+        if messages[index].visitorFirstReadAt == nil {
+            if let date = item.visitorFirstReadAt {
+                messages[index].visitorFirstReadAt = date
+                messages[index].isUnread = false
+            } else if item.isUnread && !messages[index].isUnread {
+                messages[index].isUnread = true
+            }
+        }
         // meta может подтвердить id до прихода серверных mediaId. Пустой ответ не стирает превью.
         if !item.attachments.isEmpty, messages[index].attachments != item.attachments {
             messages[index].attachments = item.attachments
