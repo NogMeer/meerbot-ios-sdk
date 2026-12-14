@@ -250,8 +250,10 @@ public final class ChatController: ObservableObject {
               pendingReactions.insert(messageId).inserted else { throw MeerBotError.cancelled }
         let epoch = identityEpoch
         defer { if identityEpoch == epoch { pendingReactions.remove(messageId) } }
+        let device = seenDeviceChanges
         try await client.setReaction(messageId: messageId, emoji: emoji)
-        guard identityEpoch == epoch else { throw MeerBotError.cancelled }
+        let revision = await client.deviceChanges
+        guard identityEpoch == epoch, device == revision else { throw MeerBotError.cancelled }
         store.applyReaction(messageId: messageId, emoji: emoji)
     }
 
@@ -569,17 +571,20 @@ public final class ChatController: ObservableObject {
                 // оборвать его на полпути нечем, да и незачем: ответ просто отбрасывается.
                 if Task.isCancelled { return }
                 let cursor = store.lastServerMessageId
-                let page = try await client.history(since: cursor > 0 ? cursor : nil, limit: 50)
+                let sequence = store.nextReactionSequence()
+                let page = try await client.history(since: cursor > 0 ? cursor : nil, limit: 50,
+                                                    reactionIds: store.nextReactionIds())
                 guard identityEpoch == epoch else { return }
                 // Устройство сменило строку: курсор относился к прежнему диалогу, и страница,
                 // прочитанная по нему, к новому не подходит — читаем историю целиком.
-                if await applyDeviceChangeIfNeeded() {
-                    guard identityEpoch == epoch else { return }
+                let changed = await applyDeviceChangeIfNeeded()
+                guard identityEpoch == epoch, !Task.isCancelled else { return }
+                if changed {
                     try await loadHistory()
                     return
                 }
                 store.setMode(page.mode)
-                mergeServerPage(page)
+                mergeServerPage(page, sequence: sequence)
                 // Без курсора сервер отдал хвост: `hasMore` значит «выше есть старее», а не
                 // «догоняй дальше» — новее хвоста ничего нет, а старое подгрузит прокрутка.
                 if cursor <= 0 {
@@ -719,6 +724,10 @@ public final class ChatController: ObservableObject {
         case let .event(published):
             return handle(published, userMessageId: userMessageId, placeholderId: placeholderId)
 
+        case let .reaction(change):
+            store.applyReactions(change, sequence: store.nextReactionSequence())
+            return false
+
         case let .accepted(acceptance):
             // Сервер прислал `clientMessageId` — он умеет идемпотентную отправку, и текстовое
             // сопоставление своих сообщений ленте больше не нужно.
@@ -764,7 +773,10 @@ public final class ChatController: ObservableObject {
                     serverId: message.messageId > 0 ? message.messageId : nil,
                     attachments: message.attachments,
                     buttons: message.buttons,
-                    actions: message.actions
+                    actions: message.actions,
+                    replyTo: message.replyTo,
+                    reaction: message.reaction,
+                    managerReaction: message.managerReaction
                 )
                 return false
             }
@@ -772,7 +784,10 @@ public final class ChatController: ObservableObject {
                 content: message.text,
                 authorName: message.authorName,
                 serverId: message.messageId > 0 ? message.messageId : nil,
-                attachments: message.attachments
+                attachments: message.attachments,
+                replyTo: message.replyTo,
+                reaction: message.reaction,
+                managerReaction: message.managerReaction
             )
             store.setOperatorTyping(nil)
             return false
@@ -863,14 +878,15 @@ public final class ChatController: ObservableObject {
         // Историю вливаем, а доставкой считаем только эхо ЭТОГО сообщения с ответом после
         // него. Раньше хватало «лента кончается ответом»: прошлый ответ бота выдавал
         // недошедшее сообщение за доставленное, замена ленты убирала его, и «Повторить» не было.
-        if await client.conversationId != nil, let page = try? await client.history() {
+        let sequence = store.nextReactionSequence()
+        if await client.conversationId != nil, let page = try? await client.history(reactionIds: store.nextReactionIds()) {
             guard identityEpoch == epoch else { return }
             await applyDeviceChangeIfNeeded()
             guard identityEpoch == epoch else { return }
             // Режим — из истории: «диалог у менеджера» означает, что ответа от модели не будет
             // вовсе, и сообщение считается устроенным без ответа.
             store.setMode(page.mode)
-            mergeServerPage(page)
+            mergeServerPage(page, sequence: sequence)
             if settleInterruptedReply(userMessageId: userMessageId, placeholderId: placeholderId) {
                 return
             }
@@ -976,7 +992,7 @@ public final class ChatController: ObservableObject {
     /// Слияние снимает пометку «не доставлено» с сообщения, которое сервер всё-таки принял.
     /// `retryableText` при этом оставался, и кнопка вела в повтор уже доставленного. Теперь он
     /// следует за последней ещё недоставленной строкой, а если таких нет — снимается.
-    private func mergeServerPage(_ page: HistoryPage) {
+    private func mergeServerPage(_ page: HistoryPage, sequence: Int) {
         // Поддержку признаём по НАЛИЧИЮ ключа у строки пользователя (пусть и со значением
         // `null`): по значению старый сервер не отличить от строк, записанных до 0.2.9.
         if let id = page.conversationId, id > 0, id != conversationId { conversationId = id }
@@ -988,6 +1004,8 @@ public final class ChatController: ObservableObject {
             }
         }
         store.mergeServerMessages(Self.map(page.messages), clientIds: clientIds)
+        for change in page.messageReactions { store.applyReactions(change, sequence: sequence) }
+        for change in page.reactions { store.applyReactions(change, sequence: sequence) }
         if !awaitingDelivery.isEmpty,
            let row = store.messages.first(where: { $0.serverId != nil && awaitingDelivery.contains($0.id) }) {
             confirmDelivery(row.id)
@@ -1014,7 +1032,8 @@ public final class ChatController: ObservableObject {
     /// в этом режиме молчит.
     private func loadHistory(limit: Int = 30, reopening: Bool = false) async throws {
         let epoch = identityEpoch
-        let page = try await client.history(limit: limit)
+        let sequence = store.nextReactionSequence()
+        let page = try await client.history(limit: limit, reactionIds: store.nextReactionIds())
         try Task.checkCancellation()
         guard identityEpoch == epoch else { return }
         // Страница прочитана уже ПОСЛЕ регистрации, то есть новой строкой устройства: сброс
@@ -1022,7 +1041,7 @@ public final class ChatController: ObservableObject {
         await applyDeviceChangeIfNeeded()
         guard identityEpoch == epoch else { return }
         store.setMode(page.mode)
-        mergeServerPage(page)
+        mergeServerPage(page, sequence: sequence)
         if reopening, page.hasMore { store.retainTail(limit) }
         // Хвост без курсора: `hasMore` — «выше есть старее».
         store.setHasOlder(page.hasMore)
@@ -1041,6 +1060,7 @@ public final class ChatController: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do {
+                let sequence = self.store.nextReactionSequence()
                 let page = try await self.client.history(before: before, limit: Self.olderPageLimit)
                 // Сменился пользователь или строка устройства — страница от чужого треда.
                 let changes = await self.client.deviceChanges
@@ -1049,7 +1069,7 @@ public final class ChatController: ObservableObject {
                     self.store.setLoadingOlder(false)
                     return
                 }
-                self.mergeServerPage(page)
+                self.mergeServerPage(page, sequence: sequence)
                 self.store.setHasOlder(page.hasMore)
                 self.store.setLoadingOlder(false)
             } catch {
@@ -1107,8 +1127,7 @@ public final class ChatController: ObservableObject {
                 attachments: item.attachments,
                 buttons: item.buttons,
                 actions: item.actions,
-                replyTo: item.replyTo,
-                reaction: item.reaction
+                replyTo: item.replyTo
             )
         }
     }

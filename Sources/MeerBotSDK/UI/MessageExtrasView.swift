@@ -7,19 +7,30 @@ public struct MessageExtrasView: View {
     private let message: ChatMessage
     private let controller: ChatController
     @ObservedObject private var store: ChatStore
+    private let documentLabel: ((Attachment) -> AnyView)?
 
-    public init(message: ChatMessage, controller: ChatController) {
+    /// Собственный вид документа у хоста не меняет обработку ссылок и медиавложений.
+    public init(message: ChatMessage, controller: ChatController, documentLabel: ((Attachment) -> AnyView)? = nil) {
+        self.documentLabel = documentLabel
         self.message = message
         self.controller = controller
         self.store = controller.store
     }
 
-    public var body: some View {
-        ForEach(message.attachments) { attachment in
-            let content = AttachmentContentView(
+    @ViewBuilder private func label(_ attachment: Attachment) -> some View {
+        if attachment.kind == "document", let documentLabel {
+            documentLabel(attachment)
+        } else {
+            AttachmentContentView(
                 messageId: message.serverId, attachment: attachment, tint: .accentColor,
                 load: { try await controller.loadMedia(messageId: $0, mediaId: $1) }
-            ).opacity(message.failed ? 0.6 : 1)
+            )
+        }
+    }
+
+    public var body: some View {
+        ForEach(message.attachments) { attachment in
+            let content = label(attachment).opacity(message.failed ? 0.6 : 1)
             if let link = attachment.link, let id = message.serverId {
                 Button {
                     controller.recordClick(messageId: id, attachmentId: attachment.mediaId)

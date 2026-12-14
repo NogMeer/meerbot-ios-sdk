@@ -43,6 +43,9 @@ public struct ManagerMessage: Equatable, Sendable {
     /// Кнопки-ссылки (только у рассылки).
     public var buttons: [MessageButton] = []
     public var actions: [MessageAction] = []
+    public var replyTo: MessageQuote?
+    public var reaction: String?
+    public var managerReaction: String?
 
     /// Рассылка бэкенда приложения — рисуется служебным сообщением, а не репликой оператора.
     public var isBroadcast: Bool { role == "system" }
@@ -78,6 +81,7 @@ struct StreamAcceptance: Equatable, Sendable {
 enum StreamEvent: Equatable, Sendable {
     case event(ChatStreamEvent)
     case accepted(StreamAcceptance)
+    case reaction(MessageReactions)
 }
 
 extension ChatStreamEvent {
@@ -109,6 +113,7 @@ extension ChatStreamEvent {
             guard let text = json?["text"] as? String else { return nil }
             let attachments = (json?["attachments"] as? [[String: Any]]).map(Attachment.parse) ?? []
             let buttons = (json?["buttons"] as? [[String: Any]]).map(MessageButton.parse) ?? []
+            let reactions = json.flatMap { MessageReactions.parse($0) }
             return .managerMessage(
                 ManagerMessage(
                     messageId: (json?["messageId"] as? Int) ?? 0,
@@ -117,7 +122,10 @@ extension ChatStreamEvent {
                     attachments: attachments,
                     role: (json?["role"] as? String) == "system" ? "system" : "assistant",
                     buttons: buttons,
-                    actions: MessageAction.parse(json?["buttons"] as? [[String: Any]] ?? [])
+                    actions: MessageAction.parse(json?["buttons"] as? [[String: Any]] ?? []),
+                    replyTo: MessageQuote.parse(json?["replyTo"] as? [String: Any]),
+                    reaction: reactions?.reaction,
+                    managerReaction: reactions?.managerReaction
                 )
             )
 
@@ -171,6 +179,11 @@ extension ChatStreamEvent {
             userMessageId: userMessageId,
             replayed: (json["replayed"] as? Bool) ?? false
         )
+    }
+
+    static func reaction(from sse: SSEEvent) -> MessageReactions? {
+        guard sse.name == "reaction", let json = decodeObject(sse.data) else { return nil }
+        return MessageReactions.parse(json)
     }
 
     private static func decodeObject(_ raw: String) -> [String: Any]? {

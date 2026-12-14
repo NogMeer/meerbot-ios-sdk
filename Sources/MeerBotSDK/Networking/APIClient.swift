@@ -189,6 +189,34 @@ public struct MobileSession: Equatable {
     public let identityStatus: IdentityStatus
 }
 
+/// Указанное поле с nil снимает реакцию. Пропущенное или неизвестное значение ничего не меняет.
+public struct MessageReactions: Equatable, Sendable {
+    public let messageId: Int
+    public let hasReaction: Bool
+    public let reaction: String?
+    public let hasManagerReaction: Bool
+    public let managerReaction: String?
+
+    static let limit = 50
+
+    static func parse(_ json: [String: Any], idKey: String = "messageId") -> Self? {
+        guard let number = json[idKey] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let id = Int(exactly: number), id > 0, id <= Int32.max else { return nil }
+        func emoji(_ key: String) -> String? {
+            guard let value = json[key] as? String, ChatMessage.reactions.contains(value) else { return nil }
+            return value
+        }
+        let user = emoji("reaction")
+        let manager = emoji("managerReaction")
+        let hasUser = user != nil || json["reaction"] is NSNull
+        let hasManager = manager != nil || json["managerReaction"] is NSNull
+        guard hasUser || hasManager else { return nil }
+        return Self(messageId: id, hasReaction: hasUser, reaction: user,
+                    hasManagerReaction: hasManager, managerReaction: manager)
+    }
+}
+
 public struct HistoryMessage: Equatable {
     public let id: Int
     public let role: String
@@ -214,6 +242,7 @@ public struct HistoryMessage: Equatable {
     public let actions: [MessageAction]
     public let replyTo: MessageQuote?
     public let reaction: String?
+    public let managerReaction: String?
 
     public init(
         id: Int,
@@ -227,7 +256,8 @@ public struct HistoryMessage: Equatable {
         buttons: [MessageButton] = [],
         actions: [MessageAction]? = nil,
         replyTo: MessageQuote? = nil,
-        reaction: String? = nil
+        reaction: String? = nil,
+        managerReaction: String? = nil
     ) {
         self.id = id
         self.role = role
@@ -241,6 +271,7 @@ public struct HistoryMessage: Equatable {
         self.actions = actions ?? MessageAction.legacy(buttons)
         self.replyTo = replyTo
         self.reaction = reaction
+        self.managerReaction = managerReaction
     }
 }
 
@@ -249,6 +280,8 @@ public struct HistoryMessage: Equatable {
 public struct HistoryPage: Equatable {
     public let conversationId: Int?
     public let messages: [HistoryMessage]
+    public let reactions: [MessageReactions]
+    let messageReactions: [MessageReactions]
     public let hasMore: Bool
     public let mode: ChatMode
     /// Сервер умеет `clientMessageId` в истории: хотя бы у одной строки `role: "user"` ключ
@@ -264,13 +297,17 @@ public struct HistoryPage: Equatable {
         hasMore: Bool,
         mode: ChatMode,
         conversationId: Int? = nil,
-        clientMessageIdsSupported: Bool = false
+        clientMessageIdsSupported: Bool = false,
+        reactions: [MessageReactions] = [],
+        messageReactions: [MessageReactions] = []
     ) {
         self.conversationId = conversationId
         self.messages = messages
         self.hasMore = hasMore
         self.mode = mode
         self.clientMessageIdsSupported = clientMessageIdsSupported
+        self.reactions = reactions
+        self.messageReactions = messageReactions
     }
 }
 
@@ -772,7 +809,7 @@ public actor APIClient {
     /// `conversationId` не передаётся: тред резолвится по устройству из токена. До первого
     /// сообщения пользователя диалога ещё нет — сервер отвечает пустой лентой, а не ошибкой.
     @discardableResult
-    public func history(since: Int? = nil, before: Int? = nil, limit: Int = 50) async throws -> HistoryPage {
+    public func history(since: Int? = nil, before: Int? = nil, limit: Int = 50, reactionIds: [Int] = []) async throws -> HistoryPage {
         precondition(since == nil || before == nil, "since и before взаимоисключающие")
         var components = URLComponents(
             url: config.baseURL.appendingPathComponent("/api/v1/mobile/messages"),
@@ -784,6 +821,15 @@ public actor APIClient {
         }
         if let before {
             query.append(URLQueryItem(name: "before", value: String(before)))
+        }
+        var requested = Set<Int>()
+        var ids: [String] = []
+        for id in reactionIds where id > 0 && id <= Int32.max && requested.insert(id).inserted {
+            ids.append(String(id))
+            if ids.count == MessageReactions.limit { break }
+        }
+        if !ids.isEmpty {
+            query.append(URLQueryItem(name: "reactionIds", value: ids.joined(separator: ",")))
         }
         components?.queryItems = query
         guard let url = components?.url else { throw MeerBotError.invalidResponse }
@@ -803,6 +849,12 @@ public actor APIClient {
 
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let reactions = (json["reactions"] as? [Any] ?? []).compactMap { item -> MessageReactions? in
+            guard let raw = item as? [String: Any], let change = MessageReactions.parse(raw),
+                  requested.contains(change.messageId) else { return nil }
+            return change
+        }
+        var messageReactions: [MessageReactions] = []
         // Поддержка `clientMessageId` — это НАЛИЧИЕ ключа у строки пользователя, а не его
         // значение: у строк, записанных до 0.2.9, сервер отдаёт `null`, и по значению старый
         // сервер (ключа нет вовсе) от нового было бы не отличить.
@@ -814,6 +866,8 @@ public actor APIClient {
                 let content = item["content"] as? String
             else { return nil }
             if role == "user", item.keys.contains("clientMessageId") { clientIdsSupported = true }
+            let state = MessageReactions.parse(item, idKey: "id")
+            if let state { messageReactions.append(state) }
             return HistoryMessage(
                 id: id,
                 role: role,
@@ -826,7 +880,8 @@ public actor APIClient {
                 buttons: (item["buttons"] as? [[String: Any]]).map(MessageButton.parse) ?? [],
                 actions: MessageAction.parse(item["buttons"] as? [[String: Any]] ?? []),
                 replyTo: MessageQuote.parse(item["replyTo"] as? [String: Any]),
-                reaction: (item["reaction"] as? String).flatMap { ChatMessage.reactions.contains($0) ? $0 : nil }
+                reaction: state?.reaction,
+                managerReaction: state?.managerReaction
             )
         }
         // Страница старых (`before`) курсор догона не двигает: он — самое новое сообщение.
@@ -837,7 +892,9 @@ public actor APIClient {
             hasMore: (json["hasMore"] as? Bool) ?? false,
             mode: ChatMode(rawValue: (json["mode"] as? String) ?? "") ?? .ai,
             conversationId: json["conversationId"] as? Int,
-            clientMessageIdsSupported: clientIdsSupported
+            clientMessageIdsSupported: clientIdsSupported,
+            reactions: reactions,
+            messageReactions: messageReactions
         )
     }
 
@@ -1121,6 +1178,10 @@ public actor APIClient {
     }
 
     private func emit(_ raw: SSEEvent, yield: (StreamEvent) -> Void) {
+        if raw.name == "reaction" {
+            if let change = ChatStreamEvent.reaction(from: raw) { yield(.reaction(change)) }
+            return
+        }
         guard let event = ChatStreamEvent.from(raw) else { return }
         if case let .meta(id, _) = event, id > 0 { conversationId = id }
         if case let .managerMessage(message) = event, message.messageId > 0 {

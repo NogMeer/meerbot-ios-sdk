@@ -185,6 +185,7 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     public var actions: [MessageAction]
     public var replyTo: MessageQuote?
     public var reaction: String?
+    public var managerReaction: String?
     public static let reactions = ["👍", "👎", "❤️", "😂", "😮", "🙏"]
 
     public var quote: MessageQuote? {
@@ -213,7 +214,8 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         buttons: [MessageButton] = [],
         actions: [MessageAction]? = nil,
         replyTo: MessageQuote? = nil,
-        reaction: String? = nil
+        reaction: String? = nil,
+        managerReaction: String? = nil
     ) {
         self.id = id
         self.serverId = serverId
@@ -229,6 +231,7 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         self.actions = actions ?? MessageAction.legacy(buttons)
         self.replyTo = replyTo
         self.reaction = reaction
+        self.managerReaction = managerReaction
     }
 }
 
@@ -378,8 +381,12 @@ public final class ChatStore: ObservableObject {
         content: String,
         authorName: String?,
         serverId: Int? = nil,
-        attachments: [Attachment] = []
+        attachments: [Attachment] = [],
+        replyTo: MessageQuote? = nil,
+        reaction: String? = nil,
+        managerReaction: String? = nil
     ) {
+        if let serverId, messages.contains(where: { $0.serverId == serverId }) { return }
         // serverId проставляется, когда его знает поток (`manager_message.messageId`): по нему
         // догон истории узнаёт уже показанную строку и не кладёт её вторично (пропуск по
         // `serverId` в `mergeServerMessages`). Без него та же строка приезжала бы дублем.
@@ -390,7 +397,10 @@ public final class ChatStore: ObservableObject {
                 author: "manager",
                 authorName: authorName,
                 content: content,
-                attachments: attachments
+                attachments: attachments,
+                replyTo: replyTo,
+                reaction: reaction,
+                managerReaction: managerReaction
             )
         )
     }
@@ -405,7 +415,8 @@ public final class ChatStore: ObservableObject {
         buttons: [MessageButton] = [],
         actions: [MessageAction]? = nil,
         replyTo: MessageQuote? = nil,
-        reaction: String? = nil
+        reaction: String? = nil,
+        managerReaction: String? = nil
     ) {
         // Повторное событие (переподключение потока) или строка, уже пришедшая догоном.
         if let serverId, messages.contains(where: { $0.serverId == serverId }) { return }
@@ -419,7 +430,8 @@ public final class ChatStore: ObservableObject {
                 buttons: buttons,
                 actions: actions,
                 replyTo: replyTo,
-                reaction: reaction
+                reaction: reaction,
+                managerReaction: managerReaction
             )
         )
     }
@@ -455,7 +467,8 @@ public final class ChatStore: ObservableObject {
     /// метод не зовёт: история вливается через `mergeServerMessages`, иначе ответ истории,
     /// пришедший после отправки, убирал бы отправленное сообщение с экрана.
     public func replaceAll(_ items: [ChatMessage]) {
-        editedReactions.removeAll()
+        reactionReads.removeAll()
+        olderReactionCursor = nil
         messages = items
         echoFloors.removeAll()
         idConfirmed.removeAll()
@@ -625,27 +638,78 @@ public final class ChatStore: ObservableObject {
         guard confirmed.count > count else { return }
         let removed = Set(confirmed.dropLast(count).map(\.id))
         messages.removeAll { removed.contains($0.id) }
-        editedReactions.formIntersection(messages.compactMap(\.serverId))
+        let retained = Set(messages.compactMap(\.serverId))
+        reactionReads = reactionReads.filter { retained.contains($0.key) }
         idConfirmed.subtract(removed)
         for id in removed { echoFloors[id] = nil }
         hasOlder = true
     }
 
-    // Страница истории могла уйти до PUT и прийти после. Включая снятие реакции,
-    // сохраняем подтверждённый выбор до выгрузки строки из ленты.
-    private var editedReactions = Set<Int>()
+    // Половина окна всегда отдана свежим сообщениям. Вторую половину двигаем
+    // по серверным ID, чтобы новые строки не мешали обходу старых.
+    private var olderReactionCursor: Int?
+
+    func nextReactionIds() -> [Int] {
+        let limit = MessageReactions.limit
+        let ids = messages.reversed().compactMap { message -> Int? in
+            guard let id = message.serverId, id > 0, id <= Int32.max,
+                  !message.failed, !message.streaming else { return nil }
+            return id
+        }
+        guard ids.count > limit else {
+            olderReactionCursor = nil
+            return ids
+        }
+        let latest = ids.prefix(limit / 2)
+        let older = ids.dropFirst(latest.count)
+        let start = olderReactionCursor.flatMap { cursor in older.firstIndex { $0 < cursor } } ?? older.startIndex
+        let chunk = older[start...].prefix(limit - latest.count)
+        olderReactionCursor = chunk.last
+        return Array(latest) + chunk
+    }
+
+    // Время начала GET и время применения PUT/SSE в одной шкале. Для каждого
+    // поля своё значение: смена своего эмодзи не блокирует ответ менеджера.
+    private var reactionSequence = 0
+    private var reactionReads: [Int: (user: Int, manager: Int)] = [:]
+
+    func nextReactionSequence() -> Int {
+        reactionSequence += 1
+        return reactionSequence
+    }
 
     func applyReaction(messageId: Int, emoji: String?) {
-        guard let index = messages.firstIndex(where: { $0.serverId == messageId }) else { return }
-        editedReactions.insert(messageId)
-        messages[index].reaction = emoji
+        applyReactions(MessageReactions(messageId: messageId, hasReaction: true, reaction: emoji,
+                                        hasManagerReaction: false, managerReaction: nil),
+                       sequence: nextReactionSequence())
+    }
+
+    func applyReactions(_ change: MessageReactions, sequence: Int) {
+        let id = change.messageId
+        guard let index = messages.firstIndex(where: { $0.serverId == id }) else { return }
+        var reads = reactionReads[id] ?? (user: 0, manager: 0)
+        if change.hasReaction && sequence >= reads.user {
+            reads.user = sequence
+            if messages[index].reaction != change.reaction { messages[index].reaction = change.reaction }
+        }
+        if change.hasManagerReaction && sequence >= reads.manager {
+            reads.manager = sequence
+            if messages[index].managerReaction != change.managerReaction {
+                messages[index].managerReaction = change.managerReaction
+            }
+        }
+        reactionReads[id] = reads
     }
 
     private func mergeInteractions(_ item: ChatMessage, at index: Int) {
         guard let id = item.serverId else { return }
-        if messages[index].replyTo != item.replyTo { messages[index].replyTo = item.replyTo }
-        if !editedReactions.contains(id), messages[index].reaction != item.reaction {
-            messages[index].reaction = item.reaction
+        if let quote = item.replyTo, messages[index].replyTo != quote { messages[index].replyTo = quote }
+        // Строка без ревизии не может заменить более свежие PUT, SSE или историю.
+        if let emoji = item.reaction, (reactionReads[id]?.user ?? 0) == 0 {
+            messages[index].reaction = emoji
+        }
+        if let emoji = item.managerReaction, (reactionReads[id]?.manager ?? 0) == 0 {
+            messages[index].managerReaction = emoji
         }
     }
 
@@ -693,7 +757,8 @@ public final class ChatStore: ObservableObject {
     }
 
     private func resetOlderPaging() {
-        editedReactions.removeAll()
+        reactionReads.removeAll()
+        olderReactionCursor = nil
         hasOlder = false
         loadingOlder = false
         olderFailed = false
