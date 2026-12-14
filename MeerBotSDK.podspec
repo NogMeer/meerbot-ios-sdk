@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name = 'MeerBotSDK'
-  s.version = '0.10.1'
+  s.version = '0.11.0'
   s.summary = 'Нативный SDK мобильного чата MeerBot'
   s.homepage = 'https://github.com/NogMeer/meerbot-ios-sdk'
   s.author = 'MeerBot'

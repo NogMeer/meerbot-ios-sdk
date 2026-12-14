@@ -583,7 +583,7 @@ public final class ChatController: ObservableObject {
                     try await loadHistory()
                     return
                 }
-                store.setMode(page.mode)
+                store.setMode(page.mode, fromHistory: sequence)
                 mergeServerPage(page, sequence: sequence)
                 // Без курсора сервер отдал хвост: `hasMore` значит «выше есть старее», а не
                 // «догоняй дальше» — новее хвоста ничего нет, а старое подгрузит прокрутка.
@@ -723,6 +723,10 @@ public final class ChatController: ObservableObject {
         switch event {
         case let .event(published):
             return handle(published, userMessageId: userMessageId, placeholderId: placeholderId)
+
+        case let .routing(item):
+            store.appendRoutingEvent(Self.mapMessage(item))
+            return false
 
         case let .reaction(change):
             store.applyReactions(change, sequence: store.nextReactionSequence())
@@ -885,7 +889,7 @@ public final class ChatController: ObservableObject {
             guard identityEpoch == epoch else { return }
             // Режим — из истории: «диалог у менеджера» означает, что ответа от модели не будет
             // вовсе, и сообщение считается устроенным без ответа.
-            store.setMode(page.mode)
+            store.setMode(page.mode, fromHistory: sequence)
             mergeServerPage(page, sequence: sequence)
             if settleInterruptedReply(userMessageId: userMessageId, placeholderId: placeholderId) {
                 return
@@ -1003,7 +1007,7 @@ public final class ChatController: ObservableObject {
                 clientIds[item.id] = clientMessageId
             }
         }
-        store.mergeServerMessages(Self.map(page.messages), clientIds: clientIds)
+        store.mergeServerMessages(page.messages.map(Self.mapMessage), clientIds: clientIds)
         for change in page.messageReactions { store.applyReactions(change, sequence: sequence) }
         for change in page.reactions { store.applyReactions(change, sequence: sequence) }
         if !awaitingDelivery.isEmpty,
@@ -1040,7 +1044,7 @@ public final class ChatController: ObservableObject {
         // ленты перед слиянием безопасен, полную историю можно вливать сразу.
         await applyDeviceChangeIfNeeded()
         guard identityEpoch == epoch else { return }
-        store.setMode(page.mode)
+        store.setMode(page.mode, fromHistory: sequence)
         mergeServerPage(page, sequence: sequence)
         if reopening, page.hasMore { store.retainTail(limit) }
         // Хвост без курсора: `hasMore` — «выше есть старее».
@@ -1109,27 +1113,26 @@ public final class ChatController: ObservableObject {
     /// «менеджер ответил → пуш → пользователь вернулся» её не было никогда.
     ///
     /// `authorKind` отсутствует у старых сборок платформы → фолбэк на прежнее поведение.
-    private static func map(_ items: [HistoryMessage]) -> [ChatMessage] {
-        items.map { item in
-            let isManager = item.authorKind == "manager"
-            // Рассылка бэкенда приложения: `role: "system"` + `authorKind: "system"`.
-            let isBroadcast = item.role == "system" && item.authorKind == "system"
-            return ChatMessage(
-                id: "srv-\(item.id)",
-                serverId: item.id,
-                role: item.role,
-                author: item.role == "assistant"
-                    ? (isManager ? "manager" : "ai")
-                    : (isBroadcast ? "system" : nil),
-                authorName: isManager ? item.authorName : nil,
-                content: item.content,
-                timestamp: item.createdAt ?? Date(),
-                attachments: item.attachments,
-                buttons: item.buttons,
-                actions: item.actions,
-                replyTo: item.replyTo
-            )
-        }
+    private static func mapMessage(_ item: HistoryMessage) -> ChatMessage {
+        let isManager = item.authorKind == "manager"
+        // Служебная отметка и рассылка имеют одинаковые роли: `role: "system"` + `authorKind: "system"`.
+        let isSystem = item.role == "system" && item.authorKind == "system"
+        return ChatMessage(
+            id: "srv-\(item.id)",
+            serverId: item.id,
+            role: item.role,
+            author: item.role == "assistant"
+                ? (isManager ? "manager" : "ai")
+                : (isSystem ? "system" : nil),
+            authorName: isManager ? item.authorName : nil,
+            content: item.content,
+            timestamp: item.createdAt ?? Date(),
+            attachments: item.attachments,
+            buttons: item.buttons,
+            actions: item.actions,
+            replyTo: item.replyTo,
+            routingEvent: item.routingEvent
+        )
     }
 
     private static func message(for error: Error) -> String {

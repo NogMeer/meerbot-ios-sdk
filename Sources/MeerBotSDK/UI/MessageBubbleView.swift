@@ -19,6 +19,20 @@ struct MessageBubbleView: View {
     }
 
     var body: some View {
+        if message.routingEvent != nil {
+            Text(verbatim: message.content)
+                .font(.caption2.weight(.medium))
+                .foregroundColor(colors.secondaryForeground)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(colors.secondaryBackground))
+                .frame(maxWidth: .infinity)
+        } else {
+            bubble
+        }
+    }
+
+    private var bubble: some View {
         HStack {
             if message.role == "user" {
                 Spacer(minLength: 40)

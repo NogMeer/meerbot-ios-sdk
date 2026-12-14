@@ -186,10 +186,11 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     public var replyTo: MessageQuote?
     public var reaction: String?
     public var managerReaction: String?
+    public let routingEvent: ChatRoutingEvent?
     public static let reactions = ["👍", "👎", "❤️", "😂", "😮", "🙏"]
 
     public var quote: MessageQuote? {
-        guard let serverId, serverId > 0, !streaming, !failed,
+        guard routingEvent == nil, let serverId, serverId > 0, !streaming, !failed,
               role == "user" || role == "assistant" || isBroadcast else { return nil }
         let kind = role == "assistant" ? (author ?? "ai") : role
         // Сервер строит цитату из первых 200 кодовых точек с одиночными пробелами.
@@ -198,7 +199,7 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     }
 
     /// Сообщение — рассылка бэкенда приложения, а не реплика бота или оператора.
-    public var isBroadcast: Bool { role == "system" && author == "system" }
+    public var isBroadcast: Bool { routingEvent == nil && role == "system" && author == "system" }
 
     public init(
         id: String = UUID().uuidString,
@@ -215,7 +216,8 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         actions: [MessageAction]? = nil,
         replyTo: MessageQuote? = nil,
         reaction: String? = nil,
-        managerReaction: String? = nil
+        managerReaction: String? = nil,
+        routingEvent: ChatRoutingEvent? = nil
     ) {
         self.id = id
         self.serverId = serverId
@@ -232,6 +234,7 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         self.replyTo = replyTo
         self.reaction = reaction
         self.managerReaction = managerReaction
+        self.routingEvent = routingEvent
     }
 }
 
@@ -312,7 +315,18 @@ public final class ChatStore: ObservableObject {
 
     public func clearDraft() { draft = "" }
 
-    public func setMode(_ newMode: ChatMode) { mode = newMode }
+    // Поздняя страница истории не должна отменить более свежую смену режима из SSE.
+    private var lastModeUpdate = 0
+
+    public func setMode(_ newMode: ChatMode) {
+        setMode(newMode, fromHistory: nextReactionSequence())
+    }
+
+    func setMode(_ newMode: ChatMode, fromHistory sequence: Int) {
+        guard sequence >= lastModeUpdate else { return }
+        lastModeUpdate = sequence
+        if mode != newMode { mode = newMode }
+    }
 
     func setHasOlder(_ value: Bool) { hasOlder = value }
 
@@ -375,6 +389,18 @@ public final class ChatStore: ObservableObject {
         while let last = messages[idx].content.last, last.isWhitespace {
             messages[idx].content.removeLast()
         }
+    }
+
+    // SSE может обогнать историю и пропустить промежуточные строки. Курсор
+    // двигает только страница истории, а повторный кадр сверяется по серверному ID.
+    func appendRoutingEvent(_ row: ChatMessage) {
+        guard let event = row.routingEvent, let id = row.serverId,
+              !messages.contains(where: { $0.serverId == id }) else { return }
+        if id > lastServerMessageId && !messages.contains(where: { ($0.serverId ?? 0) > id }) {
+            setMode(event == .managerJoined ? .human : .ai)
+            operatorTyping = nil
+        }
+        messages.insert(row, at: insertionIndex(for: row))
     }
 
     public func appendOperatorMessage(
@@ -649,7 +675,7 @@ public final class ChatStore: ObservableObject {
         let limit = MessageReactions.limit
         let ids = messages.reversed().compactMap { message -> Int? in
             guard let id = message.serverId, id > 0, id <= Int32.max,
-                  !message.failed, !message.streaming else { return nil }
+                  message.routingEvent == nil, !message.failed, !message.streaming else { return nil }
             return id
         }
         guard ids.count > limit else {
@@ -666,12 +692,12 @@ public final class ChatStore: ObservableObject {
 
     // Время начала GET и время применения PUT/SSE в одной шкале. Для каждого
     // поля своё значение: смена своего эмодзи не блокирует ответ менеджера.
-    private var reactionSequence = 0
+    private var syncSequence = 0
     private var reactionReads: [Int: (user: Int, manager: Int)] = [:]
 
     func nextReactionSequence() -> Int {
-        reactionSequence += 1
-        return reactionSequence
+        syncSequence += 1
+        return syncSequence
     }
 
     func applyReaction(messageId: Int, emoji: String?) {
@@ -682,7 +708,7 @@ public final class ChatStore: ObservableObject {
 
     func applyReactions(_ change: MessageReactions, sequence: Int) {
         let id = change.messageId
-        guard let index = messages.firstIndex(where: { $0.serverId == id }) else { return }
+        guard let index = messages.firstIndex(where: { $0.serverId == id }), messages[index].routingEvent == nil else { return }
         var reads = reactionReads[id] ?? (user: 0, manager: 0)
         if change.hasReaction && sequence >= reads.user {
             reads.user = sequence
@@ -698,7 +724,7 @@ public final class ChatStore: ObservableObject {
     }
 
     private func mergeServerDetails(_ item: ChatMessage, at index: Int) {
-        guard let id = item.serverId else { return }
+        guard let id = item.serverId, messages[index].routingEvent == nil, item.routingEvent == nil else { return }
         // meta может подтвердить id до прихода серверных mediaId. Пустой ответ не стирает превью.
         if !item.attachments.isEmpty, messages[index].attachments != item.attachments {
             messages[index].attachments = item.attachments

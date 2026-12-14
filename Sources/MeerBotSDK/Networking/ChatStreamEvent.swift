@@ -13,6 +13,7 @@
 //   event: manager_message      → {messageId, role, text, authorName, createdAt, attachments?,
 //                                 buttons?}; `role: "system"` — рассылка бэкенда приложения
 //                                 (`POST /api/v1/mobile/outbound`), а не реплика оператора
+//   event: routing_event        → строка истории с routingEvent: manager_joined или ai_resumed
 //   event: escalation           → {triggered, reason} — позвали человека (модель, просьба
 //                                 пользователя или обещание в ответе). Шлётся, если у
 //                                 приложения включена эскалация в инбокс или в Telegram;
@@ -82,6 +83,7 @@ enum StreamEvent: Equatable, Sendable {
     case event(ChatStreamEvent)
     case accepted(StreamAcceptance)
     case reaction(MessageReactions)
+    case routing(HistoryMessage)
 }
 
 extension ChatStreamEvent {
@@ -179,6 +181,11 @@ extension ChatStreamEvent {
             userMessageId: userMessageId,
             replayed: (json["replayed"] as? Bool) ?? false
         )
+    }
+
+    static func routing(from sse: SSEEvent) -> HistoryMessage? {
+        guard sse.name == "routing_event", let json = decodeObject(sse.data) else { return nil }
+        return HistoryMessage.parseRouting(json)
     }
 
     static func reaction(from sse: SSEEvent) -> MessageReactions? {

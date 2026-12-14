@@ -217,7 +217,13 @@ public struct MessageReactions: Equatable, Sendable {
     }
 }
 
-public struct HistoryMessage: Equatable {
+/// Факт смены обработчика в ленте. Ожидание оператора событием не считается.
+public enum ChatRoutingEvent: String, Sendable {
+    case managerJoined = "manager_joined"
+    case aiResumed = "ai_resumed"
+}
+
+public struct HistoryMessage: Equatable, Sendable {
     public let id: Int
     public let role: String
     public let content: String
@@ -243,6 +249,7 @@ public struct HistoryMessage: Equatable {
     public let replyTo: MessageQuote?
     public let reaction: String?
     public let managerReaction: String?
+    public let routingEvent: ChatRoutingEvent?
 
     public init(
         id: Int,
@@ -257,7 +264,8 @@ public struct HistoryMessage: Equatable {
         actions: [MessageAction]? = nil,
         replyTo: MessageQuote? = nil,
         reaction: String? = nil,
-        managerReaction: String? = nil
+        managerReaction: String? = nil,
+        routingEvent: ChatRoutingEvent? = nil
     ) {
         self.id = id
         self.role = role
@@ -272,6 +280,26 @@ public struct HistoryMessage: Equatable {
         self.replyTo = replyTo
         self.reaction = reaction
         self.managerReaction = managerReaction
+        self.routingEvent = routingEvent
+    }
+
+    static func timestamp(_ value: Any?) -> Date? {
+        guard let raw = value as? String else { return nil }
+        return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw))
+            ?? (try? Date.ISO8601FormatStyle().parse(raw))
+    }
+
+    /// И история, и поток принимают только явно размеченные служебные строки.
+    /// Никогда не переносим в них управляющие кнопки, цитаты или вложения.
+    static func parseRouting(_ item: [String: Any]) -> HistoryMessage? {
+        guard let number = item["id"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let id = Int(exactly: number), id > 0, id <= Int32.max,
+              item["role"] as? String == "system", item["authorKind"] as? String == "system",
+              let value = item["routingEvent"] as? String, let kind = ChatRoutingEvent(rawValue: value),
+              let content = item["content"] as? String,
+              let date = timestamp(item["createdAt"]) else { return nil }
+        return HistoryMessage(id: id, role: "system", content: content, createdAt: date,
+                              authorKind: "system", routingEvent: kind)
     }
 }
 
@@ -847,8 +875,6 @@ public actor APIClient {
             throw MeerBotError.invalidResponse
         }
 
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let reactions = (json["reactions"] as? [Any] ?? []).compactMap { item -> MessageReactions? in
             guard let raw = item as? [String: Any], let change = MessageReactions.parse(raw),
                   requested.contains(change.messageId) else { return nil }
@@ -860,6 +886,9 @@ public actor APIClient {
         // сервер (ключа нет вовсе) от нового было бы не отличить.
         var clientIdsSupported = false
         let messages = raw.compactMap { item -> HistoryMessage? in
+            if let event = item["routingEvent"], !(event is NSNull) {
+                return HistoryMessage.parseRouting(item)
+            }
             guard
                 let id = item["id"] as? Int,
                 let role = item["role"] as? String,
@@ -872,7 +901,7 @@ public actor APIClient {
                 id: id,
                 role: role,
                 content: content,
-                createdAt: (item["createdAt"] as? String).flatMap { formatter.date(from: $0) },
+                createdAt: HistoryMessage.timestamp(item["createdAt"]),
                 authorKind: item["authorKind"] as? String,
                 authorName: item["authorName"] as? String,
                 clientMessageId: item["clientMessageId"] as? String,
@@ -1178,6 +1207,10 @@ public actor APIClient {
     }
 
     private func emit(_ raw: SSEEvent, yield: (StreamEvent) -> Void) {
+        if raw.name == "routing_event" {
+            if let row = ChatStreamEvent.routing(from: raw) { yield(.routing(row)) }
+            return
+        }
         if raw.name == "reaction" {
             if let change = ChatStreamEvent.reaction(from: raw) { yield(.reaction(change)) }
             return
