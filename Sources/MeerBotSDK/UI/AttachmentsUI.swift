@@ -6,8 +6,8 @@
 
 import SwiftUI
 
-/// Загрузчик байтов вложения по (messageId, mediaId). Реализация — `ChatController.loadMedia`.
-typealias MediaLoader = (Int, String) async throws -> Data
+/// Загрузчик одного вложения локальной или серверной строки.
+typealias MediaLoader = () async throws -> Data
 
 /// Человекочитаемый размер файла.
 func mbFormatBytes(_ size: Int) -> String {
@@ -24,17 +24,12 @@ func mbAttachmentIcon(kind: String) -> String {
     }
 }
 
-/// Одно вложение сообщения. Картинку с сервера рисует инлайн (только UIKit и когда у неё уже
-/// есть `mediaId` и у сообщения — серверный id); всё остальное и локальные превью — плашкой.
+/// Картинки, включая локальные, рисуются в ленте. Прочие вложения — карточкой.
 struct AttachmentContentView: View {
     let messageId: Int?
     let attachment: Attachment
     let tint: Color
     let load: MediaLoader
-
-    private var canRenderRemoteImage: Bool {
-        attachment.kind == "image" && !attachment.mediaId.isEmpty && messageId != nil
-    }
 
     private var canPlayRemoteVideo: Bool {
         attachment.kind == "video" && !attachment.mediaId.isEmpty && messageId != nil
@@ -42,10 +37,10 @@ struct AttachmentContentView: View {
 
     var body: some View {
         #if canImport(UIKit)
-        if canRenderRemoteImage, let messageId {
-            AttachmentImageView(messageId: messageId, attachment: attachment, tint: tint, load: load)
-        } else if canPlayRemoteVideo, let messageId {
-            AttachmentVideoView(messageId: messageId, attachment: attachment, tint: tint, load: load)
+        if attachment.kind == "image" {
+            AttachmentImageView(attachment: attachment, tint: tint, load: load)
+        } else if canPlayRemoteVideo {
+            AttachmentVideoView(attachment: attachment, tint: tint, load: load)
         } else {
             AttachmentChip(attachment: attachment, tint: tint)
         }
@@ -98,21 +93,10 @@ struct AttachmentChip: View {
 #if canImport(UIKit)
 import UIKit
 
-/// Кэш загруженных картинок: ключ — `messageId/mediaId`. Перерисовки ленты (стриминг, тики
-/// таймера) не должны заново дёргать сеть за той же картинкой.
-enum MBMediaImageCache {
-    static let shared: NSCache<NSString, NSData> = {
-        let cache = NSCache<NSString, NSData>()
-        cache.totalCostLimit = 24 * 1024 * 1024
-        return cache
-    }()
-}
-
 /// Инлайновая картинка вложения: качается авторизованным запросом (через `load`), кладётся в
 /// кэш. Не загрузилась — плашка, а не пустота и не краш.
 struct AttachmentImageView: View {
     @Environment(\.meerBotChatColors) var colors
-    let messageId: Int
     let attachment: Attachment
     let tint: Color
     let load: MediaLoader
@@ -121,8 +105,6 @@ struct AttachmentImageView: View {
     @Environment(\.scenePhase) private var phase
     @State private var image: UIImage?
     @State private var failed = false
-
-    private var cacheKey: NSString { "\(messageId)/\(attachment.mediaId)" as NSString }
 
     var body: some View {
         Group {
@@ -143,20 +125,14 @@ struct AttachmentImageView: View {
                 .frame(width: 160, height: 120)
             }
         }
-        .task(id: "\(cacheKey)/\(reduceMotion)/\(phase)") { await loadImage() }
+        .task(id: "\(attachment.id)/\(reduceMotion)/\(phase)") { await loadImage() }
     }
 
     private func loadImage() async {
         failed = false
         do {
-            let data: Data
-            if let cached = MBMediaImageCache.shared.object(forKey: cacheKey) {
-                data = cached as Data
-            } else {
-                data = try await load(messageId, attachment.mediaId)
-                try Task.checkCancellation()
-                MBMediaImageCache.shared.setObject(data as NSData, forKey: cacheKey, cost: data.count)
-            }
+            let data = try await load()
+            try Task.checkCancellation()
             guard let media = AnimatedMedia(data: data) else { throw MeerBotError.invalidResponse }
             let count = media.count
             var index = 0
@@ -183,19 +159,19 @@ import AVKit
 /// Раздача вложений требует `Authorization: Bearer <JWT>`, а AVPlayer заголовки к запросу
 /// добавлять не умеет (публичного API нет). Поэтому файл сперва скачивается тем же
 /// авторизованным загрузчиком, что и картинки, во временный файл — и играется локально.
-/// Временный файл переиспользуется до перезапуска приложения (ключ — messageId/mediaId).
+/// Временный файл удаляется после закрытия плеера.
 struct AttachmentVideoView: View {
-    let messageId: Int
     let attachment: Attachment
     let tint: Color
     let load: MediaLoader
 
+    @State private var file: MediaPreviewFile?
     @State private var player: AVPlayer?
     @State private var loading = false
     @State private var failed = false
 
     var body: some View {
-        Button(action: play) {
+        Button { loading = true } label: {
             ZStack(alignment: .trailing) {
                 AttachmentChip(attachment: attachment, tint: tint)
                 Group {
@@ -213,10 +189,23 @@ struct AttachmentVideoView: View {
         .buttonStyle(.plain)
         .disabled(loading)
         .accessibilityLabel(failed ? "Видео не загрузилось. Повторить" : "Воспроизвести видео")
+        .task(id: loading) {
+            guard loading else { return }
+            defer { loading = false }
+            failed = false
+            do {
+                let preview = try await MediaPreviewFile.make(data: load(), attachment: attachment)
+                try Task.checkCancellation()
+                file = preview
+                player = AVPlayer(url: preview.url)
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
         .fullScreenCover(isPresented: Binding(
             get: { player != nil },
             set: { if !$0 { player?.pause(); player = nil } }
-        )) {
+        ), onDismiss: { file = nil }) {
             if let player {
                 VideoPlayer(player: player)
                     .ignoresSafeArea()
@@ -237,41 +226,6 @@ struct AttachmentVideoView: View {
         }
     }
 
-    private var localURL: URL {
-        let ext = attachment.mime.lowercased().contains("quicktime") ? "mov" : "mp4"
-        let safeMedia = attachment.mediaId.replacingOccurrences(
-            of: "[^A-Za-z0-9-]", with: "_", options: .regularExpression
-        )
-        return FileManager.default.temporaryDirectory
-            .appendingPathComponent("meerbot-video-\(messageId)-\(safeMedia).\(ext)")
-    }
-
-    private func play() {
-        let url = localURL
-        if FileManager.default.fileExists(atPath: url.path) {
-            failed = false
-            player = AVPlayer(url: url)
-            return
-        }
-        loading = true
-        failed = false
-        Task {
-            do {
-                let data = try await load(messageId, attachment.mediaId)
-                try data.write(to: url, options: .atomic)
-                await MainActor.run {
-                    loading = false
-                    player = AVPlayer(url: url)
-                }
-            } catch {
-                // Не молча: плашка показывает ошибку и повтор по тапу.
-                await MainActor.run {
-                    loading = false
-                    failed = true
-                }
-            }
-        }
-    }
 }
 
 import PhotosUI

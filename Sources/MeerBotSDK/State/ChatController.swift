@@ -304,8 +304,12 @@ public final class ChatController: ObservableObject {
             return true
         }
         retryableText = nil
-        let previews = files.map {
-            Attachment(mediaId: "", kind: $0.kind, mime: $0.mime, fileName: $0.fileName, size: $0.data.count)
+        let previews = files.map { file in
+            let item = Attachment(mediaId: "", kind: file.kind, mime: file.mime, fileName: file.fileName, size: file.data.count)
+            if file.kind == "image" || file.kind == "document" {
+                store.mediaCache.setObject(file.data as NSData, forKey: item.id as NSString, cost: file.data.count)
+            }
+            return item
         }
         let userMessage = store.appendUserMessage(trimmed, attachments: previews, replyTo: replyTo)
         pendingUploads[userMessage.id] = files
@@ -317,6 +321,34 @@ public final class ChatController: ObservableObject {
     /// ни про baseURL, ни про токен.
     public func loadMedia(messageId: Int, mediaId: String) async throws -> Data {
         try await client.mediaData(messageId: messageId, mediaId: mediaId)
+    }
+
+    /// До прихода серверного mediaId не отправляем локальный UUID в API.
+    func attachmentData(messageId: Int?, attachment: Attachment) async throws -> Data {
+        try Task.checkCancellation()
+        let cache = store.mediaCache
+        if attachment.mediaId.isEmpty {
+            if let bytes = cache.object(forKey: attachment.id as NSString) { return bytes as Data }
+            // При отправке нескольких больших файлов NSCache может вытеснить первый
+            // раньше, чем завершится его загрузка. Не копируем уже имеющиеся байты.
+            for (id, files) in pendingUploads {
+                if let row = store.messages.first(where: { $0.id == id }),
+                   let index = row.attachments.firstIndex(where: { $0.id == attachment.id }),
+                   files.indices.contains(index) { return files[index].data }
+            }
+            throw MeerBotError.invalidResponse
+        }
+        guard let messageId else { throw MeerBotError.invalidResponse }
+        let key = "\(messageId)/\(attachment.mediaId)" as NSString
+        if let bytes = cache.object(forKey: key) { return bytes as Data }
+        let data = try await loadMedia(messageId: messageId, mediaId: attachment.mediaId)
+        try Task.checkCancellation()
+        guard cache === store.mediaCache else { throw CancellationError() }
+        guard !data.isEmpty else { throw MeerBotError.invalidResponse }
+        if attachment.kind == "image" {
+            cache.setObject(data as NSData, forKey: key, cost: data.count)
+        }
+        return data
     }
 
     /// Повторить последнюю неудачную отправку.

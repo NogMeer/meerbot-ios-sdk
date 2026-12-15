@@ -17,20 +17,25 @@ public struct MessageExtrasView: View {
         self.store = controller.store
     }
 
-    @ViewBuilder private func label(_ attachment: Attachment) -> some View {
+    @ViewBuilder private func label(_ attachment: Attachment, load: @escaping MediaLoader) -> some View {
         if attachment.kind == "document", let documentLabel {
             documentLabel(attachment)
         } else {
             AttachmentContentView(
                 messageId: message.serverId, attachment: attachment, tint: .accentColor,
-                load: { try await controller.loadMedia(messageId: $0, mediaId: $1) }
+                load: load
             )
         }
     }
 
     public var body: some View {
-        ForEach(message.attachments) { attachment in
-            let content = label(attachment).opacity(message.failed ? 0.6 : 1)
+        // При подтверждении локального файла меняется mediaId, но не позиция в сообщении.
+        // Открытый Quick Look в этот момент не должен исчезать.
+        ForEach(Array(message.attachments.enumerated()), id: \.offset) { _, attachment in
+            let load: MediaLoader = {
+                try await controller.attachmentData(messageId: message.serverId, attachment: attachment)
+            }
+            let content = label(attachment, load: load).opacity(message.failed ? 0.6 : 1)
             if let link = attachment.link, let id = message.serverId {
                 Button {
                     controller.recordClick(messageId: id, attachmentId: attachment.mediaId)
@@ -39,9 +44,18 @@ public struct MessageExtrasView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(attachment.fileName ?? link.absoluteString)
             } else {
+                #if canImport(UIKit)
+                if attachment.kind == "image" || attachment.kind == "document" {
+                    AttachmentPreviewButton(attachment: attachment, load: load) { content }
+                } else {
+                    content
+                }
+                #else
                 content
+                #endif
             }
         }
+        .id(message.id)
         if let id = message.serverId {
             ForEach(message.actions) { action in
                 switch action.kind {

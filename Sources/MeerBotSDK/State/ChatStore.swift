@@ -32,8 +32,7 @@ public enum AttachmentKind {
 /// `GET /api/v1/mobile/media/<messageId>/<mediaId>` с `Authorization: Bearer <JWT>`,
 /// где `messageId` — серверный id несущего сообщения (`ChatMessage.serverId`).
 ///
-/// `mediaId` пуст у ЛОКАЛЬНОГО превью (файл выбран, но ещё не загружен): такое вложение
-/// рисуется плашкой, а не картинкой, пока догон истории не принесёт серверную версию.
+/// У локального вложения `mediaId` пуст. До подтверждения истории адресом в кэше служит `id`.
 public struct Attachment: Identifiable, Equatable, Sendable {
     /// Стабильный ключ для SwiftUI. У серверного вложения — это `mediaId`; у локального
     /// превью (mediaId пуст) — свой UUID, иначе два неотправленных файла схлопнулись бы в один.
@@ -253,6 +252,15 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
 
 @MainActor
 public final class ChatStore: ObservableObject {
+    /// Изоляция по ленте. Замена экземпляра отсекает и результаты прежних загрузок в полёте.
+    private(set) var mediaCache = makeMediaCache()
+
+    private static func makeMediaCache() -> NSCache<NSString, NSData> {
+        let cache = NSCache<NSString, NSData>()
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }
+
 
     @Published public private(set) var messages: [ChatMessage] = []
     @Published public private(set) var mode: ChatMode = .ai
@@ -783,6 +791,7 @@ public final class ChatStore: ObservableObject {
     /// но не отправленное прежним человеком следующий иначе увидел бы и мог отправить в
     /// свой тред.
     func resetForIdentityChange() {
+        mediaCache = Self.makeMediaCache()
         messages.removeAll()
         echoFloors.removeAll()
         idConfirmed.removeAll()
@@ -803,6 +812,7 @@ public final class ChatStore: ObservableObject {
     /// оставит контроллер): набранный и отправленный текст нельзя терять молча — он принадлежит
     /// тому же человеку, устройство просто сменило строку.
     func resetForDeviceChange() {
+        mediaCache = Self.makeMediaCache()
         messages.removeAll { $0.serverId != nil || $0.streaming || $0.role != "user" }
         echoFloors.removeAll()
         idConfirmed.removeAll()
