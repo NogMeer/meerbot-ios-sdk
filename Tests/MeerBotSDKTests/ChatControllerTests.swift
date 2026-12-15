@@ -1987,3 +1987,90 @@ extension ChatControllerTests {
         XCTAssertEqual(StubURLProtocol.requests(path: streamPath).count, 1)
     }
 }
+
+extension ChatControllerTests {
+    func testPreviewBeforeUploadUsesLocalBytesAndForgetsThemOnIdentityChange() async throws {
+        let controller = makeController()
+        // Загрузка ждёт смены identity: проверяем локальный путь, ещё до сетевого запроса.
+        controller.beginIdentityChange()
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+        let photo = OutgoingAttachment(data: png, fileName: "photo.png", mime: "image/png")
+        let log = OutgoingAttachment(data: Data("abc".utf8), fileName: "chat.txt", mime: "text/plain")
+        XCTAssertTrue(controller.send("", attachments: [photo, log], replyTo: nil))
+        let row = try XCTUnwrap(controller.store.messages.first)
+        XCTAssertEqual(row.attachments.count, 2)
+        for (item, expected) in zip(row.attachments, [photo, log]) {
+            XCTAssertTrue(item.mediaId.isEmpty)
+            let bytes = try await controller.attachmentData(messageId: nil, attachment: item)
+            XCTAssertEqual(bytes, expected.data)
+            controller.store.mediaCache.removeAllObjects()
+            let evicted = try await controller.attachmentData(messageId: nil, attachment: item)
+            XCTAssertEqual(evicted, expected.data)
+        }
+        controller.resetForIdentityChange()
+        controller.finishIdentityChange()
+        XCTAssertTrue(controller.store.messages.isEmpty)
+        for item in row.attachments {
+            do {
+                _ = try await controller.attachmentData(messageId: nil, attachment: item)
+                XCTFail("Данные прежнего диалога остались доступны")
+            } catch MeerBotError.invalidResponse {}
+        }
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
+    }
+
+    func testPreviewInvalidatesImageCacheAfterDeviceChange() async throws {
+        let controller = makeController()
+        let item = Attachment(mediaId: "A", kind: "image", mime: "image/png", fileName: nil, size: 1)
+        let path = "/api/v1/mobile/media/17/A"
+        stubRegister()
+        StubURLProtocol.enqueue(path: path, StubResponse(chunks: [Data([1])]), StubResponse(chunks: [Data([2])]))
+        for _ in 0..<2 {
+            let data = try await controller.attachmentData(messageId: 17, attachment: item)
+            XCTAssertEqual(data, Data([1]))
+        }
+        XCTAssertEqual(StubURLProtocol.requests(path: path).count, 1)
+        controller.store.resetForDeviceChange()
+        let other = try await controller.attachmentData(messageId: 17, attachment: item)
+        XCTAssertEqual(other, Data([2]))
+        XCTAssertEqual(StubURLProtocol.requests(path: path).count, 2)
+    }
+
+    func testPreviewDropsInFlightResponseOnIdentityChange() async throws {
+        let controller = makeController()
+        let item = Attachment(mediaId: "B", kind: "document", mime: "text/plain", fileName: nil, size: 1)
+        let path = "/api/v1/mobile/media/18/B"
+        let gate = StubGate()
+        defer { gate.open() }
+        stubRegister()
+        StubURLProtocol.enqueue(path: path, StubResponse(chunks: [Data([1])], gate: gate))
+        let first = Task { try await controller.attachmentData(messageId: 18, attachment: item) }
+        try await waitUntil("запроса вложения") { StubURLProtocol.requests(path: path).count == 1 }
+        controller.resetForIdentityChange()
+        gate.open()
+        do {
+            _ = try await first.value
+            XCTFail("Ответ старого запроса дошёл в новый диалог")
+        } catch is CancellationError {}
+    }
+
+    func testPreviewRejectsMissingMessageAndEmptyResponseAndRetriesAfterFailure() async throws {
+        let controller = makeController()
+        let item = Attachment(mediaId: "C", kind: "image", mime: "image/png", fileName: nil, size: 1)
+        do {
+            _ = try await controller.attachmentData(messageId: nil, attachment: item)
+            XCTFail("Без ID серверного сообщения запрос недопустим")
+        } catch MeerBotError.invalidResponse {}
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
+        let path = "/api/v1/mobile/media/19/C"
+        stubRegister()
+        StubURLProtocol.enqueue(path: path, StubResponse(), StubResponse(chunks: [Data([3])]))
+        do {
+            _ = try await controller.attachmentData(messageId: 19, attachment: item)
+            XCTFail("Пустой ответ не является превью")
+        } catch MeerBotError.invalidResponse {}
+        let data = try await controller.attachmentData(messageId: 19, attachment: item)
+        XCTAssertEqual(data, Data([3]))
+        XCTAssertEqual(StubURLProtocol.requests(path: path).count, 2)
+    }
+}
