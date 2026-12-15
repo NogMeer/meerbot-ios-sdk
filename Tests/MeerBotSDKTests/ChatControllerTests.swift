@@ -1933,6 +1933,10 @@ extension ChatControllerTests {
         try await waitUntil("обрыва после загрузки") { controller.store.messages.contains { $0.failed } }
         let failed = try XCTUnwrap(controller.store.messages.first { $0.failed })
         XCTAssertEqual(StubURLProtocol.requests(path: streamPath).count, 1)
+        let local = try XCTUnwrap(failed.attachments.first)
+        controller.store.mediaCache.removeAllObjects()
+        let afterFailure = try await controller.attachmentData(messageId: nil, attachment: local)
+        XCTAssertEqual(afterFailure, file.data)
         controller.retry(messageId: failed.id)
         try await waitUntil("повтора вложения") { !controller.store.sending && controller.store.messages.last?.content == "Готово" }
         let requests = StubURLProtocol.requests(path: streamPath)
@@ -1943,6 +1947,19 @@ extension ChatControllerTests {
             XCTAssertEqual(request.body?["replyToMessageId"] as? Int, 8)
             XCTAssertEqual(request.body?["uploadIds"] as? [String], ["file-1"])
         }
+        XCTAssertEqual(StubURLProtocol.requests(path: uploadPath).count, 1)
+        controller.store.confirmUserMessage(localId: failed.id, serverId: 9)
+        controller.store.mediaCache.removeAllObjects()
+        let beforeHistory = try await controller.attachmentData(messageId: 9, attachment: local)
+        XCTAssertEqual(beforeHistory, file.data)
+        let remote = Attachment(mediaId: "remote", kind: "document", mime: file.mime,
+                                fileName: file.fileName, size: file.data.count)
+        controller.store.mergeServerMessages([ChatMessage(serverId: 9, role: "user", content: "", attachments: [remote])])
+        XCTAssertNil(controller.store.outgoingFiles[failed.id])
+        do {
+            _ = try await controller.attachmentData(messageId: 9, attachment: local)
+            XCTFail("Локальный файл остался доступен после получения mediaId")
+        } catch MeerBotError.invalidResponse {}
     }
 }
 
@@ -1979,6 +1996,7 @@ extension ChatControllerTests {
         let failed = try XCTUnwrap(controller.store.messages.first)
         XCTAssertEqual(failed.content, "Отчёт")
         XCTAssertTrue(failed.requiresReattachment)
+        XCTAssertNil(controller.store.outgoingFiles[failed.id])
         XCTAssertNil(controller.retryableText)
         XCTAssertNil(controller.store.connectionError)
         controller.retry(messageId: failed.id)

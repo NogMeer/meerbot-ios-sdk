@@ -2,6 +2,24 @@ import XCTest
 @testable import MeerBotSDK
 
 final class MediaPreviewTests: XCTestCase {
+    func testRemovesOnlyAbandonedPreviewDirectories() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try manager.removeItem(at: root) }
+        let stale = root.appendingPathComponent("meerbot-preview-" + UUID().uuidString)
+        let other = root.appendingPathComponent("meerbot-preview-private")
+        let link = root.appendingPathComponent("meerbot-preview-" + UUID().uuidString)
+        let file = root.appendingPathComponent("meerbot-preview-" + UUID().uuidString)
+        try manager.createDirectory(at: stale, withIntermediateDirectories: false)
+        try manager.createDirectory(at: other, withIntermediateDirectories: false)
+        try manager.createSymbolicLink(at: link, withDestinationURL: other)
+        try Data([1]).write(to: file)
+        MediaPreviewFile.removeAbandonedPreviews(in: root)
+        XCTAssertFalse(manager.fileExists(atPath: stale.path))
+        for item in [other, link, file] { XCTAssertTrue(manager.fileExists(atPath: item.path)) }
+    }
+
     func testLogHasPrivateDirectoryAndKeepsOnlyItsOwnSanitizedFileUntilRelease() async throws {
         let log = Attachment(mediaId: "1", kind: "document", mime: "text/plain; charset=utf-8",
                              fileName: "../../Логи\u{202e} чата.html", size: 3)

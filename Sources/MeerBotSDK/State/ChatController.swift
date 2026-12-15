@@ -76,10 +76,7 @@ public final class ChatController: ObservableObject {
     // Скрываем кнопки только при подтверждении попытки из текущего открытия.
     private var awaitingDelivery = Set<String>()
     private var pendingTaps: [String: ChatTap] = [:]
-    /// Файлы исходящих сообщений, ещё не загруженные или недогруженные (обрыв на upload).
-    /// Ключ — id локальной строки; по нему `retry(messageId:)` повторяет загрузку.
-    private var pendingUploads: [String: [OutgoingAttachment]] = [:]
-    // После upload сохраняем только идентификаторы. Обрыв до подтверждения или
+    // После upload повторяем только POST с теми же идентификаторами. Обрыв до подтверждения или
     // сбой генерации после него требуют того же тела запроса, даже без подписи.
     private var uploadedIds: [String: [String]] = [:]
     /// Фоновый догон остановлен: сессию не восстановила даже перерегистрация (`device_*`,
@@ -305,14 +302,10 @@ public final class ChatController: ObservableObject {
         }
         retryableText = nil
         let previews = files.map { file in
-            let item = Attachment(mediaId: "", kind: file.kind, mime: file.mime, fileName: file.fileName, size: file.data.count)
-            if file.kind == "image" || file.kind == "document" {
-                store.mediaCache.setObject(file.data as NSData, forKey: item.id as NSString, cost: file.data.count)
-            }
-            return item
+            Attachment(mediaId: "", kind: file.kind, mime: file.mime, fileName: file.fileName, size: file.data.count)
         }
         let userMessage = store.appendUserMessage(trimmed, attachments: previews, replyTo: replyTo)
-        pendingUploads[userMessage.id] = files
+        store.outgoingFiles[userMessage.id] = files
         runWithAttachments(text: trimmed, userMessageId: userMessage.id)
         return true
     }
@@ -328,15 +321,11 @@ public final class ChatController: ObservableObject {
         try Task.checkCancellation()
         let cache = store.mediaCache
         if attachment.mediaId.isEmpty {
-            if let bytes = cache.object(forKey: attachment.id as NSString) { return bytes as Data }
-            // При отправке нескольких больших файлов NSCache может вытеснить первый
-            // раньше, чем завершится его загрузка. Не копируем уже имеющиеся байты.
-            for (id, files) in pendingUploads {
-                if let row = store.messages.first(where: { $0.id == id }),
-                   let index = row.attachments.firstIndex(where: { $0.id == attachment.id }),
-                   files.indices.contains(index) { return files[index].data }
-            }
-            throw MeerBotError.invalidResponse
+            guard let row = store.messages.first(where: { $0.attachments.contains(attachment) }),
+                  let index = row.attachments.firstIndex(of: attachment),
+                  let files = store.outgoingFiles[row.id], files.indices.contains(index)
+            else { throw MeerBotError.invalidResponse }
+            return files[index].data
         }
         guard let messageId else { throw MeerBotError.invalidResponse }
         let key = "\(messageId)/\(attachment.mediaId)" as NSString
@@ -380,7 +369,7 @@ public final class ChatController: ObservableObject {
         retryableText = nil
         store.setFailed(id: messageId, false)
         // Осталась незавершённая загрузка вложений — повторяем её, а не только отправку текста.
-        if pendingUploads[messageId] != nil {
+        if uploadedIds[messageId] == nil, store.outgoingFiles[messageId] != nil {
             runWithAttachments(text: message.content, userMessageId: messageId)
         } else {
             run(text: message.content, userMessageId: messageId, uploadIds: uploadedIds[messageId] ?? [])
@@ -388,10 +377,9 @@ public final class ChatController: ObservableObject {
     }
 
     /// Загрузить вложения строки и отправить сообщение с их `uploadIds`. Сбой загрузки не
-    /// теряет ни текст, ни файлы: строка остаётся недоставленной, `pendingUploads` — для повтора.
+    /// теряет ни текст, ни файлы: строка остаётся недоставленной, `outgoingFiles` — для повтора.
     private func runWithAttachments(text: String, userMessageId: String) {
-        guard let files = pendingUploads[userMessageId], !files.isEmpty else {
-            pendingUploads[userMessageId] = nil
+        guard let files = store.outgoingFiles[userMessageId], !files.isEmpty else {
             run(text: text, userMessageId: userMessageId)
             return
         }
@@ -418,7 +406,6 @@ public final class ChatController: ObservableObject {
                 }
                 guard self.identityEpoch == epoch else { return }
                 self.uploadedIds[userMessageId] = uploadIds
-                self.pendingUploads[userMessageId] = nil
                 self.run(text: text, userMessageId: userMessageId, uploadIds: uploadIds)
             } catch {
                 guard self.identityEpoch == epoch else { return }
@@ -634,7 +621,6 @@ public final class ChatController: ObservableObject {
         // ленты ниже.
         queuedSend = nil
         // Файлы прежнего человека не должны пережить смену: его лента стирается ниже.
-        pendingUploads.removeAll()
         uploadedIds.removeAll()
         quickReplies.removeAll()
         sentSinceOpening = false
@@ -659,7 +645,7 @@ public final class ChatController: ObservableObject {
             queuedSend = nil
             // Строку с ещё не загруженными файлами доводим через загрузку; остальные — обычным
             // путём с уже полученными `uploadIds`.
-            if pendingUploads[queued.userMessageId] != nil {
+            if queued.uploadIds.isEmpty, store.outgoingFiles[queued.userMessageId] != nil {
                 runWithAttachments(text: queued.text, userMessageId: queued.userMessageId)
             } else {
                 run(text: queued.text, userMessageId: queued.userMessageId, uploadIds: queued.uploadIds)

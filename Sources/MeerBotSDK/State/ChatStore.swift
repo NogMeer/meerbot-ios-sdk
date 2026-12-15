@@ -32,7 +32,7 @@ public enum AttachmentKind {
 /// `GET /api/v1/mobile/media/<messageId>/<mediaId>` с `Authorization: Bearer <JWT>`,
 /// где `messageId` — серверный id несущего сообщения (`ChatMessage.serverId`).
 ///
-/// У локального вложения `mediaId` пуст. До подтверждения истории адресом в кэше служит `id`.
+/// У локального вложения `mediaId` пуст. До подтверждения истории ключом превью служит `id`.
 public struct Attachment: Identifiable, Equatable, Sendable {
     /// Стабильный ключ для SwiftUI. У серверного вложения — это `mediaId`; у локального
     /// превью (mediaId пуст) — свой UUID, иначе два неотправленных файла схлопнулись бы в один.
@@ -254,6 +254,10 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
 public final class ChatStore: ObservableObject {
     /// Изоляция по ленте. Замена экземпляра отсекает и результаты прежних загрузок в полёте.
     private(set) var mediaCache = makeMediaCache()
+
+    /// Единственный комплект исходников на строку для загрузки, повтора и просмотра.
+    /// Ни uploadId, ни serverId не заменяют mediaId. До него NSCache ненадёжен.
+    var outgoingFiles: [String: [OutgoingAttachment]] = [:]
 
     private static func makeMediaCache() -> NSCache<NSString, NSData> {
         let cache = NSCache<NSString, NSData>()
@@ -500,10 +504,12 @@ public final class ChatStore: ObservableObject {
         guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
         messages[index].failed = true
         messages[index].requiresReattachment = true
+        outgoingFiles[id] = nil
     }
 
     public func removeMessage(id: String) {
         messages.removeAll { $0.id == id }
+        outgoingFiles[id] = nil
         echoFloors[id] = nil
         idConfirmed.remove(id)
     }
@@ -517,6 +523,7 @@ public final class ChatStore: ObservableObject {
         reactionReads.removeAll()
         olderReactionCursor = nil
         messages = items
+        outgoingFiles.removeAll()
         echoFloors.removeAll()
         idConfirmed.removeAll()
         bumpCursor(items)
@@ -684,7 +691,10 @@ public final class ChatStore: ObservableObject {
         let retained = Set(messages.compactMap(\.serverId))
         reactionReads = reactionReads.filter { retained.contains($0.key) }
         idConfirmed.subtract(removed)
-        for id in removed { echoFloors[id] = nil }
+        for id in removed {
+            echoFloors[id] = nil
+            outgoingFiles[id] = nil
+        }
         hasOlder = true
     }
 
@@ -767,6 +777,7 @@ public final class ChatStore: ObservableObject {
         // meta может подтвердить id до прихода серверных mediaId. Пустой ответ не стирает превью.
         if !item.attachments.isEmpty, messages[index].attachments != item.attachments {
             messages[index].attachments = item.attachments
+            outgoingFiles[messages[index].id] = nil
         }
         if let quote = item.replyTo, messages[index].replyTo != quote { messages[index].replyTo = quote }
         // Строка без ревизии не может заменить более свежие PUT, SSE или историю.
@@ -792,6 +803,7 @@ public final class ChatStore: ObservableObject {
     /// свой тред.
     func resetForIdentityChange() {
         mediaCache = Self.makeMediaCache()
+        outgoingFiles.removeAll()
         messages.removeAll()
         echoFloors.removeAll()
         idConfirmed.removeAll()
@@ -814,6 +826,8 @@ public final class ChatStore: ObservableObject {
     func resetForDeviceChange() {
         mediaCache = Self.makeMediaCache()
         messages.removeAll { $0.serverId != nil || $0.streaming || $0.role != "user" }
+        let remaining = Set(messages.map(\.id))
+        outgoingFiles = outgoingFiles.filter { remaining.contains($0.key) }
         echoFloors.removeAll()
         idConfirmed.removeAll()
         mode = .ai

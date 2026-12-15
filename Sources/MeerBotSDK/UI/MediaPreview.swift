@@ -10,12 +10,45 @@ final class MediaPreviewFile: Sendable {
 
     private init(url: URL) { self.url = url }
 
+    private static let prefix = "meerbot-preview-"
+
+    // Первый просмотр в новом процессе предшествует созданию любого его файла.
+    // Только на iOS временный каталог принадлежит приложению, а не всем процессам пользователя.
+    #if os(iOS)
+    private static let cleanPreviousSession: Void = {
+        removeAbandonedPreviews(in: FileManager.default.temporaryDirectory)
+    }()
+    #endif
+
+    static func removeAbandonedPreviews(in root: URL) {
+        let manager = FileManager.default
+        let log = Logger(subsystem: "MeerBotSDK", category: "Media")
+        do {
+            for entry in try manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+                let name = entry.lastPathComponent
+                guard name.hasPrefix(prefix), let id = UUID(uuidString: String(name.dropFirst(prefix.count))),
+                      name == prefix + id.uuidString else { continue }
+                do {
+                    let type = try manager.attributesOfItem(atPath: entry.path)[.type] as? FileAttributeType
+                    if type == .typeDirectory { try manager.removeItem(at: entry) }
+                } catch {
+                    log.error("Не удалось удалить оставшееся превью")
+                }
+            }
+        } catch {
+            log.error("Не удалось проверить каталог временных превью")
+        }
+    }
+
     static func make(data: Data, attachment: Attachment) async throws -> MediaPreviewFile {
         try Task.checkCancellation()
         guard !data.isEmpty else { throw MeerBotError.invalidResponse }
         let name = try safeName(attachment, data: data)
+        #if os(iOS)
+        _ = cleanPreviousSession
+        #endif
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("meerbot-preview-" + UUID().uuidString, isDirectory: true)
+            .appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         let file = MediaPreviewFile(url: directory.appendingPathComponent(name))
