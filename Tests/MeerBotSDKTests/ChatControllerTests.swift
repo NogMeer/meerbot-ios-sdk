@@ -254,6 +254,58 @@ final class ChatControllerTests: XCTestCase {
         ])
     }
 
+    func testBroadcastReceiptsRequireExplicitFlagAndVisibleMessage() async throws {
+        let thread = 8108
+        stubRegister()
+        let rows: [[String: Any]] = [
+            ["id": 4, "role": "system", "authorKind": "system", "content": "Сервис"],
+            ["id": 5, "role": "system", "authorKind": "system", "content": "Сервис", "isBroadcast": 1],
+            ["id": 6, "role": "system", "authorKind": "system", "content": "Смена", "isBroadcast": true,
+             "routingEvent": "manager_joined", "createdAt": now()],
+            ["id": 7, "role": "system", "authorKind": "manager", "content": "Сервис", "isBroadcast": true],
+            ["id": 8, "role": "user", "content": "Вопрос", "isBroadcast": true],
+            ["id": 9, "role": "system", "authorKind": "system", "content": "Рассылка", "isBroadcast": true, "isUnread": true],
+        ]
+        StubURLProtocol.enqueue(path: messagesPath, .json([
+            "conversationId": thread, "unreadCount": 6, "firstUnreadMessageId": 1,
+            "lastUnreadMessageId": 9, "mode": "human", "hasMore": false, "messages": rows,
+        ]))
+        StubURLProtocol.enqueue(path: receiptPath, acceptedRead(thread))
+        let controller = makeController()
+        controller.start()
+        defer { controller.stop() }
+        try await waitUntil("загрузки рассылки") { controller.isReady }
+        XCTAssertEqual(controller.unread?.unreadCount, 6)
+        XCTAssertEqual(controller.store.messages.filter(\.canMarkRead).compactMap(\.serverId), [9])
+        XCTAssertTrue(StubURLProtocol.requests(path: receiptPath).isEmpty)
+        for id in 4...9 { controller.markRead(messageId: id) }
+        try await waitUntil("квитанции рассылки") { controller.unread?.unreadCount == 5 }
+        let posts = StubURLProtocol.requests(path: receiptPath)
+        XCTAssertEqual(posts.count, 1)
+        XCTAssertEqual(posts.first?.body?["messageIds"] as? [Int], [9])
+        XCTAssertNotNil(controller.store.messages.last?.visitorFirstReadAt)
+        XCTAssertFalse(controller.store.messages.last?.canMarkRead ?? true)
+    }
+
+    func testStreamBroadcastRequiresSystemAuthorAndNoRouting() throws {
+        for (marker, expected) in [("true", true), ("false", false), ("1", false)] {
+            let json = "{\"role\":\"system\",\"author\":\"system\",\"text\":\"a\",\"isBroadcast\":\(marker)}"
+            guard case .managerMessage(let message) = ChatStreamEvent.from(SSEEvent(name: "manager_message", data: json))
+            else { return XCTFail("Ожидалась строка рассылки") }
+            XCTAssertEqual(message.receiptBroadcast, expected)
+        }
+        XCTAssertFalse(APIClient.outboundFlag(["isBroadcast": true, "routingEvent": "ai_resumed"]))
+    }
+
+    func testHalfVisibilityForNormalAndLongMessages() {
+        let viewport = CGSize(width: 200, height: 500)
+        XCTAssertTrue(ReceiptVisibility.halfVisible(CGRect(x: 0, y: 450, width: 200, height: 100), in: viewport))
+        XCTAssertFalse(ReceiptVisibility.halfVisible(CGRect(x: 0, y: 451, width: 200, height: 100), in: viewport))
+        XCTAssertTrue(ReceiptVisibility.halfVisible(CGRect(x: 0, y: 250, width: 200, height: 900), in: viewport))
+        XCTAssertFalse(ReceiptVisibility.halfVisible(CGRect(x: 0, y: 251, width: 200, height: 900), in: viewport))
+        XCTAssertFalse(ReceiptVisibility.halfVisible(.zero, in: viewport))
+    }
+
     func testOnlyDeliveredIncomingRepliesCanBeRead() {
         XCTAssertTrue(ChatMessage(serverId: 3, role: "assistant", content: "Ответ").canMarkRead)
         XCTAssertFalse(ChatMessage(role: "assistant", content: "Локальное").canMarkRead)
@@ -310,7 +362,8 @@ final class ChatControllerTests: XCTestCase {
         XCTAssertEqual(request.body?["conversationId"] as? Int, thread)
         XCTAssertEqual(request.body?["messageIds"] as? [Int], [9])
         let history = try XCTUnwrap(StubURLProtocol.requests(path: messagesPath).first)
-        XCTAssertTrue(history.url.query?.contains("receipts=1") == true)
+        XCTAssertTrue(history.url.query?.contains("receipts=2") == true)
+        XCTAssertEqual(request.url.query, "receipts=2")
     }
 
     func testReadFailureKeepsBadgeAndRestoresQueuedIdsWhenReopening() async throws {
