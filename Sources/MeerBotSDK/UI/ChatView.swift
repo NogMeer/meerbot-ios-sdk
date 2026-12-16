@@ -180,10 +180,16 @@ struct MessagesList: View {
     /// так себя не ведут, переписка обязана открываться сразу на последнем сообщении.
     /// Анимация остаётся там, где она уместна: новое сообщение в открытом чате.
     @State private var didInitialScroll = false
+    @State private var viewport = CGSize.zero
 
     var body: some View {
         ScrollViewReader { proxy in
             scrollView(proxy: proxy)
+                .coordinateSpace(name: "meerbot.feed")
+                .background(GeometryReader { frame in
+                    Color.clear.preference(key: FeedSize.self, value: frame.size)
+                })
+                .onPreferenceChange(FeedSize.self) { viewport = $0 }
         }
     }
 
@@ -209,6 +215,7 @@ struct MessagesList: View {
             // лента при этом не пересобирается — массив тот же, и сравнение отвечает сразу.
             MessagesFeed(
                 messages: store.messages,
+                viewport: didInitialScroll ? viewport : .zero,
                 greeting: store.greeting,
                 older: OlderHistoryState(
                     hasOlder: store.hasOlder,
@@ -321,6 +328,7 @@ struct MessagesList: View {
 struct MessagesFeed: View, Equatable {
     @Environment(\.meerBotChatColors) var colors
     let messages: [ChatMessage]
+    let viewport: CGSize
     let greeting: String?
     /// Состояние подгрузки старых — строка статуса над первым сообщением.
     let older: OlderHistoryState
@@ -337,7 +345,7 @@ struct MessagesFeed: View, Equatable {
     /// удобно. Без этого strict-concurrency видит обращение к `@MainActor`-состоянию из
     /// неизолированного контекста.
     nonisolated static func == (lhs: MessagesFeed, rhs: MessagesFeed) -> Bool {
-        lhs.messages == rhs.messages && lhs.greeting == rhs.greeting && lhs.older == rhs.older
+        lhs.viewport == rhs.viewport && lhs.messages == rhs.messages && lhs.greeting == rhs.greeting && lhs.older == rhs.older
     }
 
     var body: some View {
@@ -368,10 +376,56 @@ struct MessagesFeed: View, Equatable {
                         // Повторяется только своё сообщение: у ответов ассистента повторять нечего.
                         onRetry: msg.role == "user" ? { onRetry(msg.id) } : nil
                     )
+                    .modifier(VisibleReceipt(message: msg, viewport: viewport))
                     .id(msg.id)
                 }
             }
         }
+    }
+}
+
+private struct FeedSize: PreferenceKey {
+    static let defaultValue = CGSize.zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) { value = nextValue() }
+}
+
+private struct RowVisible: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = nextValue() }
+}
+
+enum ReceiptVisibility {
+    static func halfVisible(_ row: CGRect, in viewport: CGSize) -> Bool {
+        let bounds = CGRect(origin: .zero, size: viewport)
+        guard !row.isEmpty, !bounds.isEmpty, row.intersects(bounds) else { return false }
+        return row.intersection(bounds).height * 2 >= min(row.height, bounds.height)
+    }
+}
+
+/// LazyVStack заранее создаёт строки за краем экрана. Проверяем именно видимую часть.
+private struct VisibleReceipt: ViewModifier {
+    let message: ChatMessage
+    let viewport: CGSize
+    @EnvironmentObject private var controller: ChatController
+    @Environment(\.scenePhase) private var phase
+    @State private var visible = false
+
+    func body(content: Content) -> some View {
+        let eligible = message.canMarkRead && phase == .active && controller.isReady &&
+            controller.unread?.conversationId != nil
+        let candidate = eligible && visible ? message.serverId : nil
+        content
+            .background(GeometryReader { row in
+                Color.clear.preference(key: RowVisible.self, value: ReceiptVisibility.halfVisible(
+                    row.frame(in: .named("meerbot.feed")), in: viewport))
+            })
+            .onPreferenceChange(RowVisible.self) { visible = $0 }
+            .task(id: candidate) {
+                guard let candidate else { return }
+                do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
+                guard !Task.isCancelled, visible, phase == .active else { return }
+                controller.markRead(messageId: candidate)
+            }
     }
 }
 

@@ -188,11 +188,13 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     public let routingEvent: ChatRoutingEvent?
     public internal(set) var visitorFirstReadAt: Date?
     public internal(set) var isUnread: Bool
+    var receiptBroadcast = false
+    var acceptsReceipt: Bool { routingEvent == nil && (role == "assistant" || (isBroadcast && receiptBroadcast)) }
 
     /// Старые ответы тоже можно прочесть, даже если они не влияют на счётчик.
     public var canMarkRead: Bool {
         guard let serverId, serverId > 0, serverId <= Int32.max else { return false }
-        return role == "assistant" && routingEvent == nil && !streaming && !failed && visitorFirstReadAt == nil
+        return acceptsReceipt && !streaming && !failed && visitorFirstReadAt == nil
     }
 
     public static let reactions = ["👍", "👎", "❤️", "😂", "😮", "🙏"]
@@ -467,24 +469,25 @@ public final class ChatStore: ObservableObject {
         actions: [MessageAction]? = nil,
         replyTo: MessageQuote? = nil,
         reaction: String? = nil,
-        managerReaction: String? = nil
+        managerReaction: String? = nil,
+        receiptBroadcast: Bool = false
     ) {
         // Повторное событие (переподключение потока) или строка, уже пришедшая догоном.
         if let serverId, messages.contains(where: { $0.serverId == serverId }) { return }
-        _ = appendLocal(
-            ChatMessage(
-                serverId: serverId,
-                role: "system",
-                author: "system",
-                content: content,
-                attachments: attachments,
-                buttons: buttons,
-                actions: actions,
-                replyTo: replyTo,
-                reaction: reaction,
-                managerReaction: managerReaction
-            )
+        var message = ChatMessage(
+            serverId: serverId,
+            role: "system",
+            author: "system",
+            content: content,
+            attachments: attachments,
+            buttons: buttons,
+            actions: actions,
+            replyTo: replyTo,
+            reaction: reaction,
+            managerReaction: managerReaction
         )
+        message.receiptBroadcast = receiptBroadcast
+        _ = appendLocal(message)
     }
 
     func applyRating(messageId: Int, buttonId: String, value: Int) {
@@ -758,7 +761,7 @@ public final class ChatStore: ObservableObject {
         guard !receipts.isEmpty else { return }
         for i in messages.indices {
             guard let id = messages[i].serverId, let date = receipts[id],
-                  messages[i].role == "assistant", messages[i].visitorFirstReadAt == nil else { continue }
+                  messages[i].acceptsReceipt, messages[i].visitorFirstReadAt == nil else { continue }
             messages[i].visitorFirstReadAt = date
             messages[i].isUnread = false
         }
@@ -766,7 +769,8 @@ public final class ChatStore: ObservableObject {
 
     private func mergeServerDetails(_ item: ChatMessage, at index: Int) {
         guard let id = item.serverId, messages[index].routingEvent == nil, item.routingEvent == nil else { return }
-        if messages[index].visitorFirstReadAt == nil {
+        if item.receiptBroadcast { messages[index].receiptBroadcast = true }
+        if messages[index].acceptsReceipt && messages[index].visitorFirstReadAt == nil {
             if let date = item.visitorFirstReadAt {
                 messages[index].visitorFirstReadAt = date
                 messages[index].isUnread = false

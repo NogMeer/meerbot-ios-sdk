@@ -285,6 +285,8 @@ public struct HistoryMessage: Equatable, Sendable {
     public let routingEvent: ChatRoutingEvent?
     public let visitorFirstReadAt: Date?
     public let isUnread: Bool
+    // Право на квитанцию подтверждает сервер. Старые системные строки без метки пропускаем.
+    var receiptBroadcast = false
 
     public init(
         id: Int,
@@ -889,7 +891,7 @@ public actor APIClient {
             resolvingAgainstBaseURL: false
         )
         var query = [URLQueryItem(name: "limit", value: String(limit)),
-                     URLQueryItem(name: "receipts", value: "1")]
+                     URLQueryItem(name: "receipts", value: "2")]
         if let since {
             query.append(URLQueryItem(name: "since", value: String(since)))
         }
@@ -943,7 +945,7 @@ public actor APIClient {
             if role == "user", item.keys.contains("clientMessageId") { clientIdsSupported = true }
             let state = MessageReactions.parse(item, idKey: "id")
             if let state { messageReactions.append(state) }
-            return HistoryMessage(
+            var row = HistoryMessage(
                 id: id,
                 role: role,
                 content: content,
@@ -960,6 +962,8 @@ public actor APIClient {
                 visitorFirstReadAt: HistoryMessage.timestamp(item["visitorFirstReadAt"]),
                 isUnread: item["isUnread"] as? Bool == true
             )
+            row.receiptBroadcast = row.role == "system" && row.authorKind == "system" && Self.outboundFlag(item)
+            return row
         }
         // Страница старых (`before`) курсор догона не двигает: он — самое новое сообщение.
         if before == nil, let last = messages.last?.id { lastMessageId = last }
@@ -986,6 +990,11 @@ public actor APIClient {
         )
     }
 
+    static func outboundFlag(_ item: [String: Any]) -> Bool {
+        guard let flag = item["isBroadcast"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
+        return flag.boolValue && (item["routingEvent"] == nil || item["routingEvent"] is NSNull)
+    }
+
     public func markRead(conversationId: Int, messageIds: [Int]) async throws -> ChatReadResult {
         try await markRead(conversationId: conversationId, messageIds: messageIds, scope: nil)
     }
@@ -997,6 +1006,11 @@ public actor APIClient {
         else { throw MeerBotError.invalidResponse }
         let epoch = generation
         var request = makeRequest(path: "/api/v1/mobile/messages/read", method: "POST")
+        guard let endpoint = request.url, var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
+        else { throw MeerBotError.invalidResponse }
+        components.queryItems = [URLQueryItem(name: "receipts", value: "2")]
+        guard let url = components.url else { throw MeerBotError.invalidResponse }
+        request.url = url
         request.setValue("Bearer \(try await validToken())", forHTTPHeaderField: "Authorization")
         guard generation == epoch, scope == nil || scope == receiptScope else { throw MeerBotError.cancelled }
         request.httpBody = try JSONSerialization.data(withJSONObject: [

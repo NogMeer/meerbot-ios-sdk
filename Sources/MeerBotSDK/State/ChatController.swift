@@ -532,7 +532,7 @@ public final class ChatController: ObservableObject {
             pendingReads = Set(saved.filter { $0 > 0 && $0 <= Int32.max })
         }
         var known: [Int: Date] = [:]
-        for row in page.messages where row.role == "assistant" { known[row.id] = row.visitorFirstReadAt }
+        for row in page.messages where row.role == "assistant" || row.receiptBroadcast { known[row.id] = row.visitorFirstReadAt }
         if !known.isEmpty {
             store.applyReceipts(known)
             readReceipts.send(ChatReadResult(unread: state, receipts: known))
@@ -917,7 +917,8 @@ public final class ChatController: ObservableObject {
                     actions: message.actions,
                     replyTo: message.replyTo,
                     reaction: message.reaction,
-                    managerReaction: message.managerReaction
+                    managerReaction: message.managerReaction,
+                    receiptBroadcast: message.receiptBroadcast
                 )
                 return false
             }
@@ -1271,7 +1272,7 @@ public final class ChatController: ObservableObject {
         let isManager = item.authorKind == "manager"
         // Служебная отметка и рассылка имеют одинаковые роли: `role: "system"` + `authorKind: "system"`.
         let isSystem = item.role == "system" && item.authorKind == "system"
-        return ChatMessage(
+        var message = ChatMessage(
             id: "srv-\(item.id)",
             serverId: item.id,
             role: item.role,
@@ -1289,6 +1290,8 @@ public final class ChatController: ObservableObject {
             visitorFirstReadAt: item.visitorFirstReadAt,
             isUnread: item.isUnread
         )
+        message.receiptBroadcast = item.receiptBroadcast
+        return message
     }
 
     private static func message(for error: Error) -> String {

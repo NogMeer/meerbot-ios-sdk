@@ -50,6 +50,7 @@ public struct ManagerMessage: Equatable, Sendable {
 
     /// Рассылка бэкенда приложения — рисуется служебным сообщением, а не репликой оператора.
     public var isBroadcast: Bool { role == "system" }
+    var receiptBroadcast = false
 }
 
 public enum ChatStreamEvent: Equatable, Sendable {
@@ -127,7 +128,9 @@ extension ChatStreamEvent {
                     actions: MessageAction.parse(json?["buttons"] as? [[String: Any]] ?? []),
                     replyTo: MessageQuote.parse(json?["replyTo"] as? [String: Any]),
                     reaction: reactions?.reaction,
-                    managerReaction: reactions?.managerReaction
+                    managerReaction: reactions?.managerReaction,
+                    receiptBroadcast: json?["role"] as? String == "system" &&
+                        json?["author"] as? String == "system" && APIClient.outboundFlag(json ?? [:])
                 )
             )
 
