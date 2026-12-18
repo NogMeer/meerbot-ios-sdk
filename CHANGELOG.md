@@ -7,7 +7,7 @@
 
 ## [0.14.0] — 2026-12-18
 
-- `ChatMessage.readBySupport` и `ChatStore.supportReadThroughId`: свои сообщения с серверным id не больше `supportReadThroughId` из истории помечены прочитанными поддержкой. Знак только растёт, без поля у старого сервера флаг не ставится. `HistoryPage.supportReadThroughId` — разобранное поле ответа.
+- `ChatMessage.readBySupport` и `ChatStore.supportReadThroughId`: свои сообщения с серверным id не больше `supportReadThroughId` из истории помечены прочитанными поддержкой. Знак только растёт, без поля у старого сервера флаг не ставится. `HistoryPage.supportReadThroughId` — разобранное поле ответа. Параметр `readBySupport` в `ChatMessage.init` — для превью и тестов хоста.
 
 ## [0.13.0] — 2026-12-17
 

@@ -234,7 +234,8 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         managerReaction: String? = nil,
         routingEvent: ChatRoutingEvent? = nil,
         visitorFirstReadAt: Date? = nil,
-        isUnread: Bool = false
+        isUnread: Bool = false,
+        readBySupport: Bool = false
     ) {
         self.id = id
         self.serverId = serverId
@@ -253,6 +254,7 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         self.managerReaction = managerReaction
         self.routingEvent = routingEvent
         self.visitorFirstReadAt = visitorFirstReadAt
+        self.readBySupport = readBySupport
         self.isUnread = isUnread && visitorFirstReadAt == nil
     }
 }
