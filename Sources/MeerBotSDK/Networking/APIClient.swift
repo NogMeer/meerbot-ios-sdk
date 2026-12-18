@@ -355,6 +355,10 @@ public struct HistoryPage: Equatable {
     let messageReactions: [MessageReactions]
     public let hasMore: Bool
     public let mode: ChatMode
+    /// Сообщения пользователя с серверным id не больше этого прочитаны поддержкой. `nil` —
+    /// поля нет (старый сервер), сервер прислал `null` (поддержка ещё ничего не читала) или
+    /// значение не является корректным id: прочтение неизвестно, остаётся только «доставлено».
+    public let supportReadThroughId: Int?
     /// Сервер умеет `clientMessageId` в истории: хотя бы у одной строки `role: "user"` ключ
     /// ЕСТЬ — пусть даже со значением `null` (строка записана до 0.2.9).
     ///
@@ -372,9 +376,11 @@ public struct HistoryPage: Equatable {
         reactions: [MessageReactions] = [],
         messageReactions: [MessageReactions] = [],
         unread: ChatUnread? = nil,
-        receiptScope: String? = nil
+        receiptScope: String? = nil,
+        supportReadThroughId: Int? = nil
     ) {
         self.conversationId = conversationId
+        self.supportReadThroughId = supportReadThroughId
         self.messages = messages
         self.hasMore = hasMore
         self.mode = mode
@@ -977,7 +983,9 @@ public actor APIClient {
             reactions: reactions,
             messageReactions: messageReactions,
             unread: ChatUnread.parse(json),
-            receiptScope: receiptScope
+            receiptScope: receiptScope,
+            // Мусор (строка, bool, 0, отрицательное, за Int32) не роняет ленту — читается как «неизвестно».
+            supportReadThroughId: ChatUnread.number(json["supportReadThroughId"])
         )
     }
 

@@ -188,6 +188,11 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     public let routingEvent: ChatRoutingEvent?
     public internal(set) var visitorFirstReadAt: Date?
     public internal(set) var isUnread: Bool
+    /// Своё сообщение (`role == "user"`) прочитано поддержкой: серверный id не больше
+    /// `ChatStore.supportReadThroughId`. Проставляет лента; `false` — не прочитано или сервер
+    /// прочтение не сообщает (тогда о доставке говорит только `serverId != nil`).
+    /// Не путать с `visitorFirstReadAt`/`isUnread` — это прочтение ответов самим пользователем.
+    public internal(set) var readBySupport = false
     var receiptBroadcast = false
     var acceptsReceipt: Bool { routingEvent == nil && (role == "assistant" || (isBroadcast && receiptBroadcast)) }
 
@@ -284,6 +289,9 @@ public final class ChatStore: ObservableObject {
     @Published public private(set) var loadingOlder: Bool = false
     /// Последняя подгрузка старых упала — экран показывает «Повторить», автоповтора нет.
     @Published public private(set) var olderFailed: Bool = false
+    /// Водяной знак прочтения поддержкой текущего треда (`supportReadThroughId` истории).
+    /// Только растёт: запоздалый ответ опроса не снимает ✓✓. `nil` — прочтение неизвестно.
+    @Published public private(set) var supportReadThroughId: Int? = nil
 
     /// Курсор на момент появления локальной строки: её эхо на сервере обязано быть НОВЕЕ.
     ///
@@ -324,6 +332,25 @@ public final class ChatStore: ObservableObject {
         if messages[idx].serverId == nil { messages[idx].serverId = serverId }
         idConfirmed.insert(localId)
         echoFloors[localId] = nil
+        refreshSupportRead()
+    }
+
+    /// Принять водяной знак из ответа истории. `nil` (старый сервер, `null`) знак не снимает.
+    func noteSupportReadThrough(_ id: Int?) {
+        guard let id, id > (supportReadThroughId ?? 0) else { return }
+        supportReadThroughId = id
+        refreshSupportRead()
+    }
+
+    /// Флаг выводится из `serverId` и знака, поэтому пересчитывается после любого их изменения.
+    /// Пишем только отличающиеся строки — лишняя запись в `messages` будит подписчиков.
+    private func refreshSupportRead() {
+        let mark = supportReadThroughId ?? 0
+        for i in messages.indices {
+            let read = mark > 0 && messages[i].role == "user" && (messages[i].serverId ?? 0) > 0
+                && (messages[i].serverId ?? 0) <= mark
+            if messages[i].readBySupport != read { messages[i].readBySupport = read }
+        }
     }
 
     /// Строка подтверждена сервером по `clientMessageId`.
@@ -530,6 +557,7 @@ public final class ChatStore: ObservableObject {
         echoFloors.removeAll()
         idConfirmed.removeAll()
         bumpCursor(items)
+        refreshSupportRead()
     }
 
     /// Влить серверную страницу в ленту — и догон `since`, и полную историю. Идемпотентно
@@ -631,6 +659,7 @@ public final class ChatStore: ObservableObject {
         for message in messages where message.failed && idConfirmed.contains(message.id) {
             if isSettled(message.id) { setFailed(id: message.id, false) }
         }
+        refreshSupportRead()
         return added
     }
 
@@ -817,6 +846,7 @@ public final class ChatStore: ObservableObject {
         sending = false
         connectionError = nil
         lastServerMessageId = 0
+        supportReadThroughId = nil
         resetOlderPaging()
     }
 
@@ -837,6 +867,9 @@ public final class ChatStore: ObservableObject {
         mode = .ai
         operatorTyping = nil
         lastServerMessageId = 0
+        // Знак относился к прежнему треду; оставшиеся строки серверного id не имеют.
+        supportReadThroughId = nil
+        refreshSupportRead()
         // Старые страницы считались от треда прежней строки — заново их скажет хвост.
         resetOlderPaging()
     }

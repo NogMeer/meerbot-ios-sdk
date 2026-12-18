@@ -1141,6 +1141,8 @@ public final class ChatController: ObservableObject {
         updateUnread(page, sequence: sequence)
         if page.unread == nil, let id = page.conversationId, id > 0, id != conversationId { conversationId = id }
         if page.clientMessageIdsSupported { store.noteClientIdsSupported() }
+        // До слияния: строки страницы (в том числе старые, `before`) получают флаг сразу при вставке.
+        store.noteSupportReadThrough(page.supportReadThroughId)
         var clientIds: [Int: String] = [:]
         for item in page.messages {
             if let clientMessageId = item.clientMessageId, !clientMessageId.isEmpty {

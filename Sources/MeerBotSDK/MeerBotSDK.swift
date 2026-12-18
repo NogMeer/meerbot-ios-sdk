@@ -13,7 +13,7 @@ import Foundation
 import SwiftUI
 
 public enum MeerBotPlatform {
-    public static let version = "0.13.0"
+    public static let version = "0.14.0"
     public static let apiBaseUrl = "https://meerbot.ru"
 }
 

@@ -458,4 +458,68 @@ final class ChatStoreMergeTests: XCTestCase {
         XCTAssertEqual(store.lastServerMessageId, 0)
         XCTAssertTrue(store.messages.isEmpty)
     }
+
+    // MARK: Прочтение поддержкой
+
+    private func readFlags(_ store: ChatStore) -> [Int: Bool] {
+        Dictionary(uniqueKeysWithValues: store.messages.compactMap { m in m.serverId.map { ($0, m.readBySupport) } })
+    }
+
+    func testПрочтениеПоддержкойПомечаетТолькоСвоиСообщенияДоЗнака() {
+        let store = ChatStore()
+        store.mergeServerMessages([
+            serverMessage(1, role: "user", text: "a"), serverMessage(2, text: "b"),
+            serverMessage(3, role: "user", text: "c"),
+        ])
+        XCTAssertEqual(readFlags(store), [1: false, 2: false, 3: false], "без знака прочтение неизвестно")
+
+        store.noteSupportReadThrough(2)
+        XCTAssertEqual(store.supportReadThroughId, 2)
+        XCTAssertEqual(readFlags(store), [1: true, 2: false, 3: false], "ответ поддержки флага не получает")
+
+        store.noteSupportReadThrough(3)
+        XCTAssertEqual(readFlags(store), [1: true, 2: false, 3: true])
+    }
+
+    /// Запоздалый ответ опроса и старый узел без поля не снимают ✓✓.
+    func testЗнакПрочтенияНеУбывает() {
+        let store = ChatStore()
+        store.mergeServerMessages([serverMessage(4, role: "user", text: "a")])
+        store.noteSupportReadThrough(5)
+        store.noteSupportReadThrough(3)
+        store.noteSupportReadThrough(nil)
+        XCTAssertEqual(store.supportReadThroughId, 5)
+        XCTAssertTrue(store.messages[0].readBySupport)
+    }
+
+    /// Строки, пришедшие после знака (в том числе старая страница `before`), получают флаг при вставке.
+    func testСтараяСтраницаПолучаетФлагПрочтения() {
+        let store = ChatStore()
+        store.mergeServerMessages([serverMessage(20, role: "user", text: "новое")])
+        store.noteSupportReadThrough(20)
+        store.mergeServerMessages([serverMessage(10, role: "user", text: "старое"), serverMessage(11, text: "ответ")])
+        XCTAssertEqual(store.messages.compactMap(\.serverId), [10, 11, 20])
+        XCTAssertEqual(readFlags(store), [10: true, 11: false, 20: true])
+    }
+
+    func testЛокальноеСообщениеПолучаетФлагПослеПодтвержденияId() {
+        let store = ChatStore()
+        let local = store.appendUserMessage("вопрос")
+        store.noteSupportReadThrough(9)
+        XCTAssertFalse(store.messages[0].readBySupport, "без серверного id — даже не доставлено")
+        store.confirmUserMessage(localId: local.id, serverId: 9)
+        XCTAssertTrue(store.messages[0].readBySupport)
+    }
+
+    func testСменаТредаИВыходСбрасываютЗнак() {
+        let store = ChatStore()
+        store.mergeServerMessages([serverMessage(3, role: "user", text: "a")])
+        store.noteSupportReadThrough(3)
+        store.resetForDeviceChange()
+        XCTAssertNil(store.supportReadThroughId)
+        store.noteSupportReadThrough(1)
+        store.resetForLogout()
+        XCTAssertNil(store.supportReadThroughId)
+        XCTAssertTrue(store.messages.isEmpty)
+    }
 }

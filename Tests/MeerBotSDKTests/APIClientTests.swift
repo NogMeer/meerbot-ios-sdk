@@ -1116,4 +1116,26 @@ final class APIClientTests: XCTestCase {
         XCTAssertTrue(page.messages.isEmpty)
         XCTAssertEqual(page.mode, .ai)
     }
+
+    // MARK: Прочтение поддержкой (`supportReadThroughId`)
+
+    /// Число — знак; `null`, отсутствие поля и мусор — «прочтение неизвестно», лента при этом цела.
+    func testВодянойЗнакПрочтенияПоддержкойРазбираетсяБезПадений() async throws {
+        stubRegister()
+        let row: [String: Any] = ["id": 5, "role": "user", "content": "привет"]
+        let values: [Any?] = [7, NSNull(), nil, "7", true, 0, -3, 1.5, Int(Int32.max) + 1]
+        for value in values {
+            var body: [String: Any] = ["messages": [row], "hasMore": false, "mode": "human"]
+            if let value { body["supportReadThroughId"] = value }
+            StubURLProtocol.enqueue(path: messagesPath, .json(body))
+        }
+        let client = makeClient()
+        var parsed: [Int?] = []
+        for _ in values {
+            let page = try await client.history(since: 1)
+            XCTAssertEqual(page.messages.map(\.id), [5], "мусор в знаке не роняет ленту")
+            parsed.append(page.supportReadThroughId)
+        }
+        XCTAssertEqual(parsed, [7, nil, nil, nil, nil, nil, nil, nil, nil])
+    }
 }

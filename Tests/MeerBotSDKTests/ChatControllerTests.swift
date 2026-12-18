@@ -459,6 +459,31 @@ final class ChatControllerTests: XCTestCase {
         XCTAssertTrue(olderQueries[0].contains("limit=\(ChatController.olderPageLimit)"), olderQueries[0])
     }
 
+    /// Знак из хвоста применяется и к своим сообщениям старой страницы; страница без поля его не снимает.
+    func testПодгрузкаСтарыхПолучаетФлагПрочтенияПоддержкой() async throws {
+        stubRegister()
+        func user(_ id: Int) -> [String: Any] {
+            ["id": id, "role": "user", "content": "u\(id)", "createdAt": "2026-08-15T10:00:00.000Z"]
+        }
+        StubURLProtocol.enqueue(
+            path: messagesPath,
+            .json(["messages": [row(8), user(9), row(10)], "hasMore": true, "mode": "human",
+                   "supportReadThroughId": 9]),
+            .json(["messages": [user(6), row(7)], "hasMore": false, "mode": "human"])
+        )
+        let controller = makeController()
+        controller.start()
+        try await waitUntil("готовности сессии") { controller.isReady }
+        XCTAssertEqual(controller.store.supportReadThroughId, 9)
+
+        controller.loadOlder()
+        try await waitUntil("страницы старых") { controller.store.messages.count == 5 && !controller.store.loadingOlder }
+
+        let read = controller.store.messages.filter(\.readBySupport).compactMap(\.serverId)
+        XCTAssertEqual(read, [6, 9])
+        XCTAssertEqual(controller.store.supportReadThroughId, 9)
+    }
+
     func testОшибкаПодгрузкиСтарыхВиднаЭкрануИНеТрогаетЛенту() async throws {
         let controller = try await startedWithTail(then: .json([:], status: 500))
 
