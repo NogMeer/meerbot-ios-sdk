@@ -181,6 +181,12 @@ struct MessagesList: View {
     /// Анимация остаётся там, где она уместна: новое сообщение в открытом чате.
     @State private var didInitialScroll = false
     @State private var viewport = CGSize.zero
+    /// Живое подключение менеджера, замеченное, пока экран открыт (см. `ChatTimeline.Join`).
+    @State private var observedJoin: ChatTimeline.Join?
+
+    private var timeline: ChatTimeline {
+        ChatTimeline(messages: store.messages, mode: store.mode, hasOlder: store.hasOlder, observedJoin: observedJoin)
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -214,7 +220,7 @@ struct MessagesList: View {
             // каждая буква публикует изменение всего стора: этот вью перестраивается. Сама
             // лента при этом не пересобирается — массив тот же, и сравнение отвечает сразу.
             MessagesFeed(
-                messages: store.messages,
+                rows: timeline.rows,
                 viewport: didInitialScroll ? viewport : .zero,
                 greeting: store.greeting,
                 older: OlderHistoryState(
@@ -254,10 +260,16 @@ struct MessagesList: View {
         // `MeerBot.shared` и переживает закрытие чата, поэтому при ПОВТОРНОМ открытии
         // список уже непустой, `messages.count` не меняется — и `onChange` не срабатывает
         // вовсе. Без этой ветки второй заход в чат всегда открывался сверху.
-        .onAppear { jumpToBottom(proxy, animated: false) }
+        .onAppear {
+            rememberJoin()
+            jumpToBottom(proxy, animated: false)
+        }
+        // Переход в human без ответа менеджера: запоминаем место плашки, чтобы она осталась,
+        // если менеджер вернёт чат ассистенту молча, а серверного маркера ещё нет.
+        .onChange(of: store.mode) { _ in rememberJoin() }
         // Ключ — ПОСЛЕДНЕЕ сообщение, а не их число: подгрузка старых сверху меняет число,
         // но не должна сбрасывать читающего историю вниз.
-        .onChange(of: store.messages.last?.id) { _ in
+        .onChange(of: timeline.lastId) { _ in
             // Первый приход истории — мгновенно (экран должен ОТКРЫТЬСЯ внизу, а не
             // доехать туда); дальше новые сообщения — с анимацией, как в мессенджерах.
             jumpToBottom(proxy, animated: didInitialScroll)
@@ -274,12 +286,12 @@ struct MessagesList: View {
         .onReceive(NotificationCenter.default.publisher(
             for: UIResponder.keyboardWillChangeFrameNotification
         )) { note in
-            guard let last = store.messages.last else { return }
+            guard let last = timeline.lastId else { return }
             let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey]
                 as? Double ?? 0.25
             didInitialScroll = true
             withAnimation(.easeOut(duration: duration)) {
-                proxy.scrollTo(last.id, anchor: .bottom)
+                proxy.scrollTo(last, anchor: .bottom)
             }
             // Второй проход следующим тиком — из-за ПЕРВОГО показа клавиатуры. Уведомление
             // приходит до того, как вставка применена к списку, и первый `scrollTo` считает
@@ -288,7 +300,7 @@ struct MessagesList: View {
             // уже новая, поэтому баг ловился только на первом.
             DispatchQueue.main.async {
                 withAnimation(.easeOut(duration: duration)) {
-                    proxy.scrollTo(last.id, anchor: .bottom)
+                    proxy.scrollTo(last, anchor: .bottom)
                 }
             }
         }
@@ -304,21 +316,27 @@ struct MessagesList: View {
         onLoadOlder()
     }
 
+    private func rememberJoin() {
+        if store.mode != .ai { observedJoin = timeline.liveJoin }
+    }
+
+    /// Низ ленты — последняя СТРОКА, а не последнее сообщение: плашка смены собеседника
+    /// может стоять после него.
     private func jumpToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
-        guard let last = store.messages.last else { return }
+        guard let last = timeline.lastId else { return }
         didInitialScroll = true
 
         if animated {
-            withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+            withAnimation { proxy.scrollTo(last, anchor: .bottom) }
             return
         }
 
-        proxy.scrollTo(last.id, anchor: .bottom)
+        proxy.scrollTo(last, anchor: .bottom)
         // Второй проход после кадра отрисовки: список ленивый (`LazyVStack`), и в момент
         // открытия нижние ячейки ещё не материализованы — `scrollTo` по их id тогда не
         // срабатывает вовсе, и чат так и остаётся сверху.
         DispatchQueue.main.async {
-            proxy.scrollTo(last.id, anchor: .bottom)
+            proxy.scrollTo(last, anchor: .bottom)
         }
     }
 }
@@ -327,7 +345,8 @@ struct MessagesList: View {
 /// пересобирать (см. `MessagesList.list`).
 struct MessagesFeed: View, Equatable {
     @Environment(\.meerBotChatColors) var colors
-    let messages: [ChatMessage]
+    /// Строки ленты: сообщения и плашки смены собеседника (`ChatTimeline`).
+    let rows: [ChatTimeline.Row]
     let viewport: CGSize
     let greeting: String?
     /// Состояние подгрузки старых — строка статуса над первым сообщением.
@@ -345,12 +364,12 @@ struct MessagesFeed: View, Equatable {
     /// удобно. Без этого strict-concurrency видит обращение к `@MainActor`-состоянию из
     /// неизолированного контекста.
     nonisolated static func == (lhs: MessagesFeed, rhs: MessagesFeed) -> Bool {
-        lhs.viewport == rhs.viewport && lhs.messages == rhs.messages && lhs.greeting == rhs.greeting && lhs.older == rhs.older
+        lhs.viewport == rhs.viewport && lhs.rows == rhs.rows && lhs.greeting == rhs.greeting && lhs.older == rhs.older
     }
 
     var body: some View {
         LazyVStack(spacing: 0) {
-            if messages.isEmpty {
+            if rows.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "bubble.left.and.bubble.right")
                         .font(.system(size: 40))
@@ -370,14 +389,19 @@ struct MessagesFeed: View, Equatable {
                         .onAppear { onTopVisible(true) }
                         .onDisappear { onTopVisible(false) }
                 }
-                ForEach(messages) { msg in
-                    MessageBubbleView(
-                        message: msg,
-                        // Повторяется только своё сообщение: у ответов ассистента повторять нечего.
-                        onRetry: msg.role == "user" ? { onRetry(msg.id) } : nil
-                    )
-                    .modifier(VisibleReceipt(message: msg, viewport: viewport))
-                    .id(msg.id)
+                ForEach(rows) { row in
+                    switch row {
+                    case let .message(msg):
+                        MessageBubbleView(
+                            message: msg,
+                            // Повторяется только своё сообщение: у ответов ассистента повторять нечего.
+                            onRetry: msg.role == "user" ? { onRetry(msg.id) } : nil
+                        )
+                        .modifier(VisibleReceipt(message: msg, viewport: viewport))
+                        .id(msg.id)
+                    case let .notice(id, kind):
+                        HandoffNoticeView(kind: kind).id(id)
+                    }
                 }
             }
         }
