@@ -221,6 +221,7 @@ struct MessagesList: View {
             // лента при этом не пересобирается — массив тот же, и сравнение отвечает сразу.
             MessagesFeed(
                 rows: timeline.rows,
+                hiddenReceipts: timeline.hiddenReceipts,
                 viewport: didInitialScroll ? viewport : .zero,
                 greeting: store.greeting,
                 older: OlderHistoryState(
@@ -347,6 +348,8 @@ struct MessagesFeed: View, Equatable {
     @Environment(\.meerBotChatColors) var colors
     /// Строки ленты: сообщения и плашки смены собеседника (`ChatTimeline`).
     let rows: [ChatTimeline.Row]
+    /// Скрытые служебные ответы, прочтение которых засчитывает строка с этим id.
+    let hiddenReceipts: [String: [ChatMessage]]
     let viewport: CGSize
     let greeting: String?
     /// Состояние подгрузки старых — строка статуса над первым сообщением.
@@ -364,7 +367,20 @@ struct MessagesFeed: View, Equatable {
     /// удобно. Без этого strict-concurrency видит обращение к `@MainActor`-состоянию из
     /// неизолированного контекста.
     nonisolated static func == (lhs: MessagesFeed, rhs: MessagesFeed) -> Bool {
-        lhs.viewport == rhs.viewport && lhs.rows == rhs.rows && lhs.greeting == rhs.greeting && lhs.older == rhs.older
+        lhs.viewport == rhs.viewport && lhs.rows == rhs.rows && lhs.hiddenReceipts == rhs.hiddenReceipts && lhs.greeting == rhs.greeting && lhs.older == rhs.older
+    }
+
+    /// Скрытый служебный ответ подтверждает прочтение вместе со строкой, где он «живёт»:
+    /// прозрачный слой той же рамки проходит тот же порог видимости, что и сама строка.
+    @ViewBuilder
+    private func hiddenReceiptProbes(for id: String) -> some View {
+        if let hidden = hiddenReceipts[id] {
+            ZStack {
+                ForEach(hidden) { message in
+                    Color.clear.modifier(VisibleReceipt(message: message, viewport: viewport))
+                }
+            }
+        }
     }
 
     var body: some View {
@@ -398,9 +414,12 @@ struct MessagesFeed: View, Equatable {
                             onRetry: msg.role == "user" ? { onRetry(msg.id) } : nil
                         )
                         .modifier(VisibleReceipt(message: msg, viewport: viewport))
+                        .background(hiddenReceiptProbes(for: msg.id))
                         .id(msg.id)
                     case let .notice(id, kind):
-                        HandoffNoticeView(kind: kind).id(id)
+                        HandoffNoticeView(kind: kind)
+                            .background(hiddenReceiptProbes(for: id))
+                            .id(id)
                     }
                 }
             }

@@ -114,6 +114,65 @@ final class ChatTimelineTests: XCTestCase {
         XCTAssertEqual(rows([bot, user, resumed], .ai, observedJoin: observed), ["a", "c", "bot"])
     }
 
+    private static let closedNotice =
+        "Разговор с менеджером завершён — снова на связи AI-ассистент. Если появятся вопросы, пишите."
+    private static let timeoutNotice =
+        "Менеджер давно не отвечал — снова на связи AI-ассистент. Если нужен человек, напишите «позови человека»."
+
+    /// Оба старых служебных текста после менеджера — плашка возврата бота вместо пузыря,
+    /// в том числе безымянный «менеджер» из потока и текст с пробелами по краям.
+    func testBotReturnNoticeBecomesPill() {
+        for text in [Self.closedNotice, Self.timeoutNotice] {
+            let notice = ChatMessage(id: "n", serverId: 30, role: "assistant", author: "ai", content: "  \(text)\n")
+            XCTAssertEqual(rows([human, notice, user, bot], .ai), ["manager", "b", "bot", "c", "a"])
+            let timeline = ChatTimeline(messages: [human, notice], mode: .ai, hasOlder: false)
+            XCTAssertEqual(timeline.rows.last?.id, "n", "плашка берёт id скрытого ответа")
+            let unnamed = ChatMessage(id: "n", role: "assistant", author: "manager", content: text)
+            XCTAssertEqual(rows([human, unnamed], .ai), ["manager", "b", "bot"])
+            // Граница неполной страницы: кто был до — неизвестно, сам текст говорит о менеджере.
+            XCTAssertEqual(rows([unnamed], .ai, hasOlder: true), ["bot"])
+        }
+    }
+
+    /// Менеджера перед служебным текстом не было — ни пузыря, ни плашки.
+    func testBotReturnNoticeWithoutManagerIsHidden() {
+        let notice = ChatMessage(id: "n", serverId: 30, role: "assistant", author: "ai", content: Self.timeoutNotice)
+        XCTAssertEqual(rows([notice], .ai), [])
+        XCTAssertEqual(rows([bot, user, notice], .ai), ["a", "c"])
+        // Прочтение скрытого ответа засчитывает соседняя строка — счётчик непрочитанного сходится.
+        let timeline = ChatTimeline(messages: [bot, user, notice], mode: .ai, hasOlder: false)
+        XCTAssertEqual(timeline.hiddenReceipts["c"]?.map(\.id), ["n"])
+    }
+
+    /// Одна смена — одна плашка: маркер `ai_resumed` рядом со служебным текстом в любом порядке.
+    func testBotReturnNoticeDedupsWithMarker() {
+        let joined = marker("m1", .managerJoined, serverId: 10)
+        let resumed = marker("m2", .aiResumed, serverId: 40)
+        let notice = ChatMessage(id: "n", serverId: 30, role: "assistant", author: "ai", content: Self.closedNotice)
+        XCTAssertEqual(rows([joined, human, resumed, notice, bot], .ai), ["manager", "b", "bot", "a"])
+        XCTAssertEqual(rows([joined, human, notice, resumed, bot], .ai), ["manager", "b", "bot", "a"])
+        let timeline = ChatTimeline(messages: [joined, human, resumed, notice], mode: .ai, hasOlder: false)
+        XCTAssertEqual(timeline.rows.last?.id, "m2")
+        XCTAssertEqual(timeline.hiddenReceipts["m2"]?.map(\.id), ["n"])
+    }
+
+    /// Только точный текст без вложений, кнопок, подписи и не в процессе генерации.
+    func testOnlyExactNoticeIsReplaced() {
+        let file = Attachment(mediaId: "f", kind: "document", mime: "text/plain", fileName: "logs.txt", size: 10)
+        let variants = [
+            ChatMessage(id: "x", role: "assistant", author: "ai", content: Self.closedNotice, attachments: [file]),
+            ChatMessage(id: "x", role: "assistant", author: "manager", authorName: "Анна", content: Self.closedNotice),
+            ChatMessage(id: "x", role: "assistant", author: "ai", content: Self.closedNotice, streaming: true),
+            ChatMessage(id: "x", role: "assistant", author: "ai", content: Self.closedNotice + " Ещё вопрос?"),
+            ChatMessage(id: "x", role: "user", content: Self.closedNotice),
+            ChatMessage(id: "x", role: "system", author: "system", content: Self.closedNotice),
+        ]
+        for message in variants {
+            XCTAssertFalse(message.isBotReturnNotice, message.content)
+            XCTAssertTrue(rows([message], .ai).contains("x"))
+        }
+    }
+
     func testOwnMessageStatus() {
         XCTAssertEqual(OwnMessageStatus.of(ChatMessage(role: "user", content: "C")), .sending)
         XCTAssertEqual(OwnMessageStatus.of(ChatMessage(serverId: 7, role: "user", content: "C")), .delivered)
